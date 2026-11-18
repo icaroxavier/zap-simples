@@ -12,6 +12,18 @@ if (!APP_USER || !APP_PASS || !API_KEY) {
 }
 process.on('unhandledRejection', (e) => console.error('erro não tratado:', e?.message || e));
 
+// A biblioteca de criptografia do Baileys (libsignal) imprime sessões inteiras, com chaves
+// privadas, via console.log/info. Isso não pode ir para os logs da hospedagem.
+for (const metodo of ['log', 'info', 'warn']) {
+  const original = console[metodo].bind(console);
+  console[metodo] = (...args) => {
+    const primeiro = typeof args[0] === 'string' ? args[0] : '';
+    if (/^(Closing |Removing old closed session|Session already|Decrypted message with closed session|Opening session|Migrating session)/i.test(primeiro)) return;
+    if (args.some((a) => a && typeof a === 'object' && ('_chains' in a || 'currentRatchet' in a || 'indexInfo' in a))) return;
+    original(...args);
+  };
+}
+
 conectar().catch((e) => { console.error('falha ao iniciar WhatsApp:', e); wa.state = 'erro: ' + e.message; });
 
 // ---------- Auth (login único + chave de API + 2FA opcional) ----------
