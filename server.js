@@ -3,7 +3,8 @@ import crypto from 'node:crypto';
 import { BufferJSON, isJidGroup, jidNormalizedUser } from 'baileys';
 import { q } from './db.js';
 import { verificarTotp } from './totp.js';
-import { ativarCache, baixarMidia, buscarNoCelular, conectar, infoMensagem, previa, telefoneDe, wa } from './wa.js';
+import { ativarCache, baixarMidia, buscarNoCelular, conectar, enviarConteudo, infoMensagem, previa, telefoneDe, wa } from './wa.js';
+import { lerInterativo, montarResposta, textoDaResposta, TIPOS_INTERATIVOS, TIPOS_RESPOSTA } from './interativo.js';
 
 const { APP_USER, APP_PASS, API_KEY, PORT = 3000 } = process.env;
 if (!APP_USER || !APP_PASS || !API_KEY) {
@@ -187,8 +188,35 @@ const ROTULO = {
   chat: 'texto', image: 'imagem', video: 'vídeo', audio: 'áudio', ptt: 'áudio de voz', document: 'documento',
   sticker: 'figurinha', location: 'localização', vcard: 'contato', multi_vcard: 'contatos', poll_creation: 'enquete',
   revoked: 'mensagem apagada', gp2: 'aviso do grupo', call_log: 'chamada', event: 'evento',
+  interativo: 'menu interativo', resposta: 'resposta a menu', produto: 'produto', convite: 'convite de grupo',
 };
 const COM_MIDIA = new Set(['image', 'video', 'audio', 'ptt', 'document', 'sticker']);
+
+const tipoDe = (t) => (TIPOS_INTERATIVOS.has(t) ? 'interativo' : TIPOS_RESPOSTA.has(t) ? 'resposta'
+  : t === 'productMessage' ? 'produto' : t === 'groupInviteMessage' ? 'convite' : t);
+
+// Menus: botões, listas e formulários (e as respostas a eles)
+async function detalhesInterativo(item, raw) {
+  const m = JSON.parse(raw, BufferJSON.reviver);
+  if (item.tipo === 'resposta') { item.texto = textoDaResposta(m.message) || item.texto; return; }
+  const info = lerInterativo(m.message);
+  if (!info) return;
+  item.interativo = info;
+  item.texto = '';
+  // formulário: campos que já foram enviados antes para o mesmo formulário (a empresa define os campos)
+  const forms = [...info.opcoes, ...(info.cartoes || []).flatMap((c) => c.opcoes)].filter((o) => o.tipo === 'formulario');
+  for (const f of forms) {
+    f.camposConhecidos = [];
+    if (!f.flowId) continue;
+    const r = await q(
+      `select raw from zap.messages where type in ('interactiveResponseMessage', 'resposta')
+       and raw like '%' || $1 || '%' order by ts desc limit 1`, [f.flowId]);
+    if (!r.rows[0]) continue;
+    const resp = JSON.parse(r.rows[0].raw, BufferJSON.reviver);
+    const p = JSON.parse(resp.message?.interactiveResponseMessage?.nativeFlowResponseMessage?.paramsJson || '{}');
+    f.camposConhecidos = Object.keys(p).filter((k) => !['flow_token', 'wa_flow_response_params'].includes(k));
+  }
+}
 
 function detalhes(item, raw) {
   const m = JSON.parse(raw, BufferJSON.reviver);
@@ -263,15 +291,18 @@ app.get('/api/messages', auth, async (req, res) => {
       autor: m.from_me
         ? { nome: 'Eu', telefone: null }
         : { id: m.sender_jid, nome: m.nome_contato || m.push_name || null, telefone: m.sender_pn ? tel(m.sender_pn.split('@')[0]) : await telefoneDe(m.sender_jid) },
-      tipo: m.type,
-      tipoRotulo: ROTULO[m.type] || m.type,
-      suportado: m.type in ROTULO,
+      tipo: tipoDe(m.type),
+      tipoRotulo: ROTULO[tipoDe(m.type)] || m.type,
+      suportado: tipoDe(m.type) in ROTULO,
       texto: m.body || '',
       data: iso(m.ts),
       encaminhada: false,
     };
     if (m.type !== 'chat' || m.raw.includes('isForwarded') || m.raw.includes('quotedMessage')) {
       try { detalhes(item, m.raw); } catch {}
+    }
+    if (item.tipo === 'interativo' || item.tipo === 'resposta') {
+      try { await detalhesInterativo(item, m.raw); } catch (e) { console.error('menu ilegível:', e.message); }
     }
     return item;
   }));
@@ -327,6 +358,28 @@ app.get('/api/recipient', auth, precisaConexao, async (req, res) => {
 });
 
 // Envia mensagem: { "id": "..." } ou { "numero": "5511999999999" }, mais { "texto": "..." }
+// Responde a um menu: { chat, id (da mensagem), escolha: { tipo: 'resposta'|'lista', id } | { tipo: 'formulario', campos } }
+app.post('/api/interact', auth, precisaConexao, async (req, res) => {
+  if (SOMENTE_LEITURA) return res.status(403).json({ erro: 'modo só leitura: envio desativado (READ_ONLY)' });
+  try {
+    const { chat, id, escolha } = req.body;
+    if (!chat || !id || !escolha?.tipo) return res.status(400).json({ erro: 'informe chat, id e escolha' });
+    const r = await q('select raw from zap.messages where chat_jid = $1 and id = $2', [chat, id]);
+    if (!r.rows[0]) return res.status(404).json({ erro: 'mensagem não encontrada (abra a conversa antes)' });
+    const original = JSON.parse(r.rows[0].raw, BufferJSON.reviver);
+    const conteudo = montarResposta(original.message, escolha);
+    const msg = await enviarConteudo(chat, conteudo, original);
+    const texto = textoDaResposta(conteudo) || JSON.stringify(escolha);
+    const destino = await resolverDestino({ id: chat });
+    const via = req.get('x-api-key') ? 'api' : 'web';
+    await q('insert into zap.send_log (via, chat_jid, phone, text, message_id) values ($1, $2, $3, $4, $5)',
+      [via, chat, destino.telefone, '[resposta a menu] ' + texto, msg.key.id]);
+    res.json({ ok: true, id: msg.key.id, resposta: texto, destino });
+  } catch (e) {
+    res.status(e.status || 400).json({ erro: e.message });
+  }
+});
+
 app.post('/api/send', auth, precisaConexao, async (req, res) => {
   if (SOMENTE_LEITURA) return res.status(403).json({ erro: 'modo só leitura: envio desativado (READ_ONLY)' });
   try {

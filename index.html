@@ -17,6 +17,15 @@
   .autor { font-size: 12px; font-weight: 600; color: #0b6e4f; }
   .tag { display: inline-block; font-size: 11px; padding: 0 6px; border-radius: 8px; background: #dde; color: #335; margin-right: 4px; }
   .tag.aviso { background: #fff3cd; color: #7a5b00; }
+  .menu { border-left: 3px solid #25d366; background: #fff; padding: 6px 8px; margin: 4px 0; border-radius: 4px; }
+  .menu .cab { font-weight: 600; }
+  .menu .rod { font-size: 12px; color: #666; }
+  .menu .opcoes { margin-top: 6px; display: flex; flex-wrap: wrap; gap: 4px; align-items: center; }
+  .menu .opcoes button { border: 1px solid #25d366; background: #f0fff4; border-radius: 14px; padding: 3px 10px; }
+  .menu select { max-width: 100%; padding: 4px; }
+  .menu textarea { width: 100%; font-family: monospace; font-size: 12px; }
+  .cartoes { display: flex; gap: 6px; overflow-x: auto; }
+  .cartoes .menu { min-width: 200px; }
   .midia img, .midia video { max-width: 260px; max-height: 260px; display: block; margin-top: 4px; border-radius: 4px; }
   small, .info { color: #666; }
   .erro { color: #b00020; background: #fdecee; border: 1px solid #f5c2c7; border-radius: 6px; padding: 6px 8px; margin: 6px 0; }
@@ -205,7 +214,7 @@ function cartao(c) {
   const msgs = el('div');
   const msgsStatus = el('div', { className: 'hidden' });
   const mais = el('button', { textContent: 'Carregar mensagens mais antigas', className: 'hidden' });
-  const estado = { offset: 0, grupo: c.grupo };
+  const estado = { offset: 0, grupo: c.grupo, nome: c.nome || c.telefone || 'esta conversa' };
   const ler = el('button', { textContent: 'Ler mensagens' });
   ler.onclick = () => { msgs.innerHTML = ''; estado.offset = 0; lerMsgs(c.id, ler, msgs, msgsStatus, mais, estado); };
   mais.onclick = () => lerMsgs(c.id, mais, msgs, msgsStatus, mais, estado);
@@ -220,7 +229,7 @@ async function lerMsgs(id, btn, box, boxStatus, mais, estado) {
     const r = await comLoading(btn, boxStatus, 'Carregando mensagens…', () =>
       api(`/api/messages?id=${encodeURIComponent(id)}&limit=${MSGS_POR_PAGINA}&offset=${estado.offset}`));
     const frag = document.createDocumentFragment();
-    r.itens.forEach((m) => frag.append(renderMsg(m, estado.grupo)));
+    r.itens.forEach((m) => frag.append(renderMsg(m, estado.grupo, estado.nome)));
     box.prepend(frag); // as mais antigas entram em cima
     status(boxStatus, 'info', r.aviso || (box.children.length ? '' : 'Sem mensagens nesta conversa'));
     estado.offset = r.proximoOffset ?? estado.offset;
@@ -230,7 +239,7 @@ async function lerMsgs(id, btn, box, boxStatus, mais, estado) {
 
 const BOTAO_MIDIA = { image: 'Ver imagem', sticker: 'Ver figurinha', video: 'Ver vídeo', audio: 'Ouvir áudio', ptt: 'Ouvir áudio', document: 'Abrir documento' };
 
-function renderMsg(m, grupo) {
+function renderMsg(m, grupo, nomeConversa) {
   const d = el('div', { className: 'msg' + (m.deMim ? ' mim' : '') });
   if (!m.deMim && (grupo || m.autor?.nome)) {
     const a = m.autor || {};
@@ -243,6 +252,7 @@ function renderMsg(m, grupo) {
 
   if (m.texto) d.append(document.createTextNode(m.texto + ' '));
   if (m.midia) d.append(blocoMidia(m));
+  if (m.interativo) d.append(blocoMenu(m, nomeConversa));
   if (m.localizacao) {
     const { lat, lng, nome } = m.localizacao;
     d.append(el('a', { href: `https://www.google.com/maps?q=${lat},${lng}`, target: '_blank', rel: 'noopener', textContent: '📍 ' + (nome || `${lat}, ${lng}`) }), ' ');
@@ -280,6 +290,95 @@ function blocoMidia(m) {
   };
   box.append(btn, st);
   return box;
+}
+
+// ---------- Menus interativos (botões, listas, formulários) ----------
+function blocoMenu(m, nomeConversa) {
+  const caixa = el('div');
+  const st = el('div', { className: 'hidden' });
+  const conf = el('div', { className: 'confirma hidden' });
+
+  // confirmação antes de responder, como no envio de mensagens
+  const responder = (rotulo, escolha) => {
+    conf.innerHTML = '';
+    conf.append(
+      el('b', { textContent: 'Confirmar resposta?' }), el('br'),
+      document.createTextNode('Para: '), el('b', { textContent: nomeConversa }), el('br'),
+      document.createTextNode('Resposta: '), el('b', { textContent: rotulo }), el('br'));
+    const ok = el('button', { textContent: 'Confirmar e responder', className: 'enviar', disabled: somenteLeitura });
+    const nao = el('button', { textContent: 'Cancelar', onclick: () => conf.classList.add('hidden') });
+    ok.onclick = async () => {
+      try {
+        const r = await comLoading(ok, st, 'Respondendo…', () =>
+          api('/api/interact', { method: 'POST', body: JSON.stringify({ chat: m.chat, id: m.id, escolha }) }));
+        conf.classList.add('hidden');
+        status(st, 'ok', 'Respondido ✔ ' + r.resposta);
+      } catch {}
+    };
+    conf.append(ok, nao);
+    conf.classList.remove('hidden');
+  };
+
+  const montar = (info) => {
+    const box = el('div', { className: 'menu' });
+    if (info.cabecalho) box.append(el('div', { className: 'cab', textContent: info.cabecalho }));
+    if (info.texto) box.append(el('div', { textContent: info.texto }));
+    if (info.rodape) box.append(el('div', { className: 'rod', textContent: info.rodape }));
+    const ops = el('div', { className: 'opcoes' });
+    for (const o of info.opcoes || []) {
+      if (o.tipo === 'resposta') {
+        ops.append(el('button', { textContent: o.texto, title: 'responder com esta opção', onclick: () => responder(o.texto, { tipo: 'resposta', id: o.id }) }));
+      } else if (o.tipo === 'lista') {
+        const sel = el('select');
+        sel.append(el('option', { value: '', textContent: o.texto + '…' }));
+        for (const sec of o.secoes || []) {
+          const grupo = el('optgroup', { label: sec.titulo || 'Opções' });
+          for (const l of sec.linhas) grupo.append(el('option', { value: l.id, textContent: l.titulo + (l.descricao ? ' — ' + l.descricao : '') }));
+          sel.append(grupo);
+        }
+        const b = el('button', { textContent: 'Responder', onclick: () => {
+          const op = sel.selectedOptions[0];
+          if (!sel.value) return status(st, 'erro', 'Escolha uma opção da lista');
+          responder(op.textContent, { tipo: 'lista', id: sel.value });
+        } });
+        ops.append(sel, b);
+      } else if (o.tipo === 'link') {
+        ops.append(el('a', { href: o.url, target: '_blank', rel: 'noopener', textContent: '🔗 ' + (o.texto || o.url) }));
+      } else if (o.tipo === 'ligar') {
+        ops.append(el('a', { href: 'tel:' + o.telefone, textContent: '📞 ' + (o.texto || '') + ' ' + o.telefone }));
+      } else if (o.tipo === 'copiar') {
+        ops.append(el('button', { textContent: '📋 ' + (o.texto || 'Copiar') + ': ' + o.codigo, onclick: () => navigator.clipboard?.writeText(o.codigo).then(() => status(st, 'ok', 'Copiado')) }));
+      } else if (o.tipo === 'formulario') {
+        const f = el('div', { style: 'width:100%' });
+        f.append(el('div', { textContent: '📝 Formulário: ' + o.texto }));
+        f.append(el('small', { textContent: 'Os campos são definidos pela empresa e não vêm na mensagem. ' +
+          (o.camposConhecidos?.length ? 'Campos usados da última vez: ' + o.camposConhecidos.join(', ') + '. ' : 'Sem envio anterior para saber os campos. ') +
+          'Experimental: o mais seguro é preencher no celular.' }));
+        const modelo = Object.fromEntries((o.camposConhecidos || []).map((k) => [k, '']));
+        const ta = el('textarea', { rows: 4, value: JSON.stringify(modelo, null, 2) });
+        const b = el('button', { textContent: 'Enviar formulário', onclick: () => {
+          let campos;
+          try { campos = JSON.parse(ta.value); } catch { return status(st, 'erro', 'Os campos precisam estar em JSON válido'); }
+          responder('formulário: ' + Object.entries(campos).map(([k, v]) => k + '=' + v).join(', '), { tipo: 'formulario', campos });
+        } });
+        f.append(ta, b);
+        ops.append(f);
+      } else {
+        ops.append(el('span', { className: 'tag aviso', textContent: 'botão "' + (o.texto || o.nome) + '" não suportado' }));
+      }
+    }
+    if (ops.children.length) box.append(ops);
+    return box;
+  };
+
+  caixa.append(montar(m.interativo));
+  if (m.interativo.cartoes?.length) {
+    const c = el('div', { className: 'cartoes' });
+    m.interativo.cartoes.forEach((card) => c.append(montar(card)));
+    caixa.append(c);
+  }
+  caixa.append(conf, st);
+  return caixa;
 }
 
 // ---------- Envio (com confirmação) ----------

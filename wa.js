@@ -1,6 +1,6 @@
 // Conexão com o WhatsApp via Baileys (sem navegador) e gravação de tudo no Postgres
 import makeWASocket, {
-  Browsers, BufferJSON, DisconnectReason, downloadMediaMessage, fetchLatestBaileysVersion,
+  Browsers, BufferJSON, generateWAMessageFromContent, DisconnectReason, downloadMediaMessage, fetchLatestBaileysVersion,
   getContentType, isJidBroadcast, isJidGroup, isJidNewsletter, isJidStatusBroadcast, isLidUser,
   jidNormalizedUser, makeCacheableSignalKeyStore, normalizeMessageContent, toNumber,
 } from 'baileys';
@@ -8,6 +8,7 @@ import pino from 'pino';
 import QRCode from 'qrcode';
 import { dedupe, pool, q, upsertMany } from './db.js';
 import { limparSessao, usePgAuthState } from './pg-auth-state.js';
+import { lerInterativo, textoDaResposta, TIPOS_INTERATIVOS, TIPOS_RESPOSTA } from './interativo.js';
 
 const logger = pino({ level: process.env.LOG_LEVEL || 'fatal' });
 
@@ -45,6 +46,13 @@ export function infoMensagem(m) {
     return null;
   }
   if (IGNORAR.has(ct)) return null;
+  if (TIPOS_INTERATIVOS.has(ct)) {
+    const info = lerInterativo(m.message);
+    return { tipo: 'interativo', texto: [info?.cabecalho, info?.texto].filter(Boolean).join(' · ') };
+  }
+  if (TIPOS_RESPOSTA.has(ct)) return { tipo: 'resposta', texto: textoDaResposta(m.message) || '' };
+  if (ct === 'productMessage') return { tipo: 'produto', texto: content[ct]?.product?.title || '' };
+  if (ct === 'groupInviteMessage') return { tipo: 'convite', texto: content[ct]?.groupName || '' };
   const c = content[ct] || {};
   let tipo = TIPO_POR_CONTEUDO[ct] || ct; // tipo desconhecido fica com o nome cru (a página avisa)
   if (ct === 'audioMessage' && c.ptt) tipo = 'ptt';
@@ -57,7 +65,8 @@ export function infoMensagem(m) {
 
 const ts = (m) => toNumber(m.messageTimestamp || 0);
 export const previa = (tipo, texto) => {
-  const ROT = { chat: '', image: 'imagem', video: 'vídeo', audio: 'áudio', ptt: 'áudio de voz', document: 'documento', sticker: 'figurinha', location: 'localização', vcard: 'contato', multi_vcard: 'contatos', poll_creation: 'enquete', gp2: 'aviso do grupo', call_log: 'chamada', event: 'evento' };
+  const ROT = { chat: '', image: 'imagem', video: 'vídeo', audio: 'áudio', ptt: 'áudio de voz', document: 'documento', sticker: 'figurinha', location: 'localização', vcard: 'contato', multi_vcard: 'contatos', poll_creation: 'enquete', gp2: 'aviso do grupo', call_log: 'chamada', event: 'evento', interativo: 'menu', produto: 'produto', convite: 'convite de grupo' };
+  if (tipo === 'resposta') return '↩ ' + (texto || '').slice(0, 78);
   if (tipo === 'chat') return (texto || '').slice(0, 80);
   return `[${ROT[tipo] ?? tipo}]` + (texto ? ' ' + texto.slice(0, 60) : '');
 };
@@ -370,6 +379,13 @@ export async function conectar() {
 }
 
 // ---------- Ações usadas pela API ----------
+export async function enviarConteudo(jid, content, quoted) {
+  const msg = generateWAMessageFromContent(jid, content, { userJid: wa.me, quoted });
+  await wa.sock.relayMessage(jid, msg.message, { messageId: msg.key.id });
+  await enfileirar('envio', () => salvarMensagens([msg]));
+  return msg;
+}
+
 export async function telefoneDe(jid) {
   if (!jid) return null;
   if (jid.endsWith('@s.whatsapp.net')) return '+' + jid.split('@')[0];
