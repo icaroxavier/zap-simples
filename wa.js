@@ -1,0 +1,414 @@
+// Conexão com o WhatsApp via Baileys (sem navegador) e gravação de tudo no Postgres
+import makeWASocket, {
+  Browsers, BufferJSON, DisconnectReason, downloadMediaMessage, fetchLatestBaileysVersion,
+  getContentType, isJidBroadcast, isJidGroup, isJidNewsletter, isJidStatusBroadcast, isLidUser,
+  jidNormalizedUser, makeCacheableSignalKeyStore, normalizeMessageContent, toNumber,
+} from 'baileys';
+import pino from 'pino';
+import QRCode from 'qrcode';
+import { dedupe, pool, q, upsertMany } from './db.js';
+import { limparSessao, usePgAuthState } from './pg-auth-state.js';
+
+const logger = pino({ level: process.env.LOG_LEVEL || 'fatal' });
+
+export const wa = { sock: null, state: 'iniciando', qr: null, me: null };
+
+// ---------- Normalização de mensagens ----------
+const TIPO_POR_CONTEUDO = {
+  conversation: 'chat',
+  extendedTextMessage: 'chat',
+  imageMessage: 'image',
+  videoMessage: 'video',
+  ptvMessage: 'video',
+  audioMessage: 'audio',
+  documentMessage: 'document',
+  documentWithCaptionMessage: 'document',
+  stickerMessage: 'sticker',
+  locationMessage: 'location',
+  liveLocationMessage: 'location',
+  contactMessage: 'vcard',
+  contactsArrayMessage: 'multi_vcard',
+  pollCreationMessage: 'poll_creation',
+  pollCreationMessageV2: 'poll_creation',
+  pollCreationMessageV3: 'poll_creation',
+  eventMessage: 'event',
+  callLogMesssage: 'call_log',
+};
+// Conteúdos que não viram "mensagem" na conversa
+const IGNORAR = new Set(['protocolMessage', 'reactionMessage', 'senderKeyDistributionMessage', 'messageContextInfo', 'pollUpdateMessage', 'keepInChatMessage', 'encReactionMessage']);
+
+export function infoMensagem(m) {
+  const content = normalizeMessageContent(m.message);
+  const ct = content ? getContentType(content) : null;
+  if (!ct) {
+    if (m.messageStubType) return { tipo: 'gp2', texto: '' }; // aviso de sistema (entrou no grupo, mudou nome etc.)
+    return null;
+  }
+  if (IGNORAR.has(ct)) return null;
+  const c = content[ct] || {};
+  let tipo = TIPO_POR_CONTEUDO[ct] || ct; // tipo desconhecido fica com o nome cru (a página avisa)
+  if (ct === 'audioMessage' && c.ptt) tipo = 'ptt';
+  const doc = ct === 'documentWithCaptionMessage' ? c.message?.documentMessage || {} : c;
+  const texto =
+    content.conversation || c.text || c.caption || doc.caption ||
+    (tipo === 'poll_creation' ? c.name : '') || (tipo === 'event' ? c.name : '') || '';
+  return { tipo, texto };
+}
+
+const ts = (m) => toNumber(m.messageTimestamp || 0);
+export const previa = (tipo, texto) => {
+  const ROT = { chat: '', image: 'imagem', video: 'vídeo', audio: 'áudio', ptt: 'áudio de voz', document: 'documento', sticker: 'figurinha', location: 'localização', vcard: 'contato', multi_vcard: 'contatos', poll_creation: 'enquete', gp2: 'aviso do grupo', call_log: 'chamada', event: 'evento' };
+  if (tipo === 'chat') return (texto || '').slice(0, 80);
+  return `[${ROT[tipo] ?? tipo}]` + (texto ? ' ' + texto.slice(0, 60) : '');
+};
+
+// Remove miniaturas em base64 antes de salvar (ocupam espaço e não são necessárias para baixar a mídia)
+const semMiniatura = (k, v) => (k === 'jpegThumbnail' || k === 'thumbnailDirectPath' ? undefined : BufferJSON.replacer(k, v));
+
+function ignorarChat(jid) {
+  return !jid || isJidStatusBroadcast(jid) || isJidBroadcast(jid) || isJidNewsletter(jid);
+}
+
+// ---------- Gravação no banco ----------
+async function salvarLidMaps(pares) {
+  const rows = pares.filter((p) => p?.lid && p?.pn).map((p) => ({ lid: jidNormalizedUser(p.lid), pn: jidNormalizedUser(p.pn) }));
+  await upsertMany('lid_map', ['lid', 'pn'], rows, 'lid', ['pn']);
+}
+
+async function salvarContatos(contatos) {
+  const rows = contatos.filter((c) => c?.id && !isJidGroup(c.id)).map((c) => ({
+    jid: jidNormalizedUser(c.id),
+    lid: c.lid ? jidNormalizedUser(c.lid) : (isLidUser(c.id) ? jidNormalizedUser(c.id) : null),
+    pn: c.phoneNumber ? jidNormalizedUser(c.phoneNumber) : null,
+    name: c.name || null,
+    notify: c.notify || null,
+    verified_name: c.verifiedName || null,
+  }));
+  await upsertMany('contacts', ['jid', 'lid', 'pn', 'name', 'notify', 'verified_name'], rows, 'jid', [
+    'lid = coalesce(excluded.lid, contacts.lid)', 'pn = coalesce(excluded.pn, contacts.pn)',
+    'name = coalesce(excluded.name, contacts.name)', 'notify = coalesce(excluded.notify, contacts.notify)',
+    'verified_name = coalesce(excluded.verified_name, contacts.verified_name)', 'updated_at = now()',
+  ]);
+  await salvarLidMaps(contatos.map((c) => ({ lid: c.lid || (isLidUser(c.id) ? c.id : null), pn: c.phoneNumber })));
+}
+
+async function salvarChats(chats, { absoluto = false } = {}) {
+  const rows = chats.filter((c) => c?.id && !ignorarChat(c.id)).map((c) => ({
+    jid: jidNormalizedUser(c.id),
+    name: c.name || c.subject || null,
+    is_group: isJidGroup(c.id),
+    unread: absoluto && typeof c.unreadCount === 'number' ? Math.max(c.unreadCount, 0) : null,
+    last_ts: c.conversationTimestamp ? toNumber(c.conversationTimestamp) : null,
+  }));
+  await upsertMany('chats', ['jid', 'name', 'is_group', 'unread', 'last_ts'], rows.map((r) => ({ ...r, unread: r.unread ?? 0 })), 'jid', [
+    'name = coalesce(excluded.name, chats.name)', 'is_group = excluded.is_group',
+    absoluto ? 'unread = excluded.unread' : 'unread = chats.unread',
+    'last_ts = greatest(chats.last_ts, excluded.last_ts)', 'updated_at = now()',
+  ]);
+}
+
+// ---------- Mensagens: cache sob demanda ----------
+// Só guardamos no banco as mensagens de conversas que alguém abriu (chats.cached = true).
+// As demais ficam só na memória (somem num reinício) e a conversa guarda apenas a última mensagem (prévia).
+const memoria = new Map(); // chat_jid -> Map(id -> row)
+const MAX_POR_CHAT = 200;
+const MAX_TOTAL = 5000;
+let totalMemoria = 0;
+function guardarNaMemoria(r) {
+  let m = memoria.get(r.chat_jid);
+  if (!m) memoria.set(r.chat_jid, (m = new Map()));
+  if (!m.has(r.id)) totalMemoria++;
+  m.set(r.id, r);
+  if (m.size > MAX_POR_CHAT) { m.delete(m.keys().next().value); totalMemoria--; } // descarta a mais antiga que entrou
+  // passou do limite geral: descarta as conversas mais antigas da memória
+  for (const [jid, msgs] of memoria) {
+    if (totalMemoria <= MAX_TOTAL) break;
+    if (jid === r.chat_jid) continue;
+    totalMemoria -= msgs.size;
+    memoria.delete(jid);
+  }
+}
+
+// Quem está esperando o celular mandar o histórico de uma conversa (busca sob demanda)
+const esperandoHistorico = new Map(); // chat_jid -> [resolve]
+function avisarHistorico(chats) {
+  for (const c of chats) {
+    const lista = esperandoHistorico.get(c);
+    if (!lista) continue;
+    esperandoHistorico.delete(c);
+    lista.forEach((fn) => fn(true));
+  }
+}
+
+const linhaDe = (m, info, chat) => ({
+  chat_jid: chat, id: m.key.id, from_me: !!m.key.fromMe,
+  sender_jid: m.key.fromMe ? wa.me : jidNormalizedUser(m.key.participant || m.key.remoteJid),
+  push_name: m.pushName || null, ts: ts(m), type: info.tipo, body: info.texto,
+  raw: JSON.stringify(m, semMiniatura),
+});
+
+async function salvarMensagens(msgs, { novas = false, usarMemoria = true } = {}) {
+  const rows = [], pares = [], nomes = [], revogadas = [], editadas = [];
+  for (const m of msgs) {
+    const chat = m.key?.remoteJid && jidNormalizedUser(m.key.remoteJid);
+    if (ignorarChat(chat) || !m.key.id) continue;
+    const pm = normalizeMessageContent(m.message)?.protocolMessage;
+    // mensagem apagada (REVOKE = 0) ou editada (MESSAGE_EDIT = 14): apontam para a original
+    if (pm?.key?.id && pm.type === 0) { revogadas.push({ chat, id: pm.key.id }); continue; }
+    if (pm?.key?.id && pm.type === 14 && pm.editedMessage) {
+      const info = infoMensagem({ message: pm.editedMessage });
+      if (info) editadas.push({ chat, id: pm.key.id, texto: info.texto });
+      continue;
+    }
+    const info = infoMensagem(m);
+    if (!info) continue;
+    const r = linhaDe(m, info, chat);
+    rows.push(r);
+    // aproveita os pares LID <-> telefone que vêm nas chaves
+    if (m.key.remoteJidAlt) pares.push(isLidUser(m.key.remoteJid) ? { lid: m.key.remoteJid, pn: m.key.remoteJidAlt } : { lid: m.key.remoteJidAlt, pn: m.key.remoteJid });
+    if (m.key.participant && m.key.participantAlt) pares.push(isLidUser(m.key.participant) ? { lid: m.key.participant, pn: m.key.participantAlt } : { lid: m.key.participantAlt, pn: m.key.participant });
+    if (!m.key.fromMe && m.pushName && r.sender_jid && !isJidGroup(r.sender_jid)) nomes.push({ id: r.sender_jid, notify: m.pushName });
+  }
+  if (pares.length) await salvarLidMaps(pares);
+  if (nomes.length) await salvarContatos(nomes);
+
+  // guarda no banco só as conversas em cache; o resto vai para a memória
+  const chatsDoLote = [...new Set([...rows.map((r) => r.chat_jid), ...revogadas.map((x) => x.chat), ...editadas.map((x) => x.chat)])];
+  const emCache = new Set(chatsDoLote.length
+    ? (await q('select jid from zap.chats where cached and jid = any($1)', [chatsDoLote])).rows.map((x) => x.jid)
+    : []);
+  await upsertMensagens(rows.filter((r) => emCache.has(r.chat_jid)));
+  if (usarMemoria) rows.filter((r) => !emCache.has(r.chat_jid)).forEach(guardarNaMemoria);
+
+  // última mensagem de cada conversa: mantém prévia e "âncora" sempre atualizadas
+  const ultimas = new Map();
+  for (const r of rows) if (!ultimas.has(r.chat_jid) || ultimas.get(r.chat_jid).ts <= r.ts) ultimas.set(r.chat_jid, r);
+  for (const r of ultimas.values()) {
+    const naoLida = novas && !r.from_me && r.type !== 'gp2' ? 1 : 0;
+    await q(
+      `insert into zap.chats (jid, is_group, last_ts, last_preview, last_type, last_from_me, last_key, last_raw, unread)
+       values ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+       on conflict (jid) do update set
+         unread = chats.unread + $9,
+         last_preview = case when coalesce(chats.last_ts, 0) <= $3 then $4 else chats.last_preview end,
+         last_type    = case when coalesce(chats.last_ts, 0) <= $3 then $5 else chats.last_type end,
+         last_from_me = case when coalesce(chats.last_ts, 0) <= $3 then $6 else chats.last_from_me end,
+         last_key     = case when coalesce(chats.last_ts, 0) <= $3 then $7 else chats.last_key end,
+         last_raw     = case when coalesce(chats.last_ts, 0) <= $3 then $8 else chats.last_raw end,
+         last_ts = greatest(chats.last_ts, $3), updated_at = now()`,
+      [r.chat_jid, isJidGroup(r.chat_jid), r.ts, previa(r.type, r.body), r.type, r.from_me, r.id, r.raw, naoLida],
+    );
+    if (isJidGroup(r.chat_jid)) garantirNomeGrupo(r.chat_jid);
+  }
+
+  // apagadas / editadas: atualiza banco, memória e a prévia (se for a última mensagem)
+  for (const { chat, id } of revogadas) {
+    await q("update zap.messages set type = 'revoked', body = '' where chat_jid = $1 and id = $2", [chat, id]);
+    const mem = memoria.get(chat)?.get(id);
+    if (mem) Object.assign(mem, { type: 'revoked', body: '' });
+    await q("update zap.chats set last_preview = '[mensagem apagada]', last_type = 'revoked' where jid = $1 and last_key = $2", [chat, id]);
+  }
+  for (const { chat, id, texto } of editadas) {
+    await q('update zap.messages set body = $3 where chat_jid = $1 and id = $2', [chat, id, texto]);
+    const mem = memoria.get(chat)?.get(id);
+    if (mem) mem.body = texto;
+    await q("update zap.chats set last_preview = left($3, 80) where jid = $1 and last_key = $2 and last_type = 'chat'", [chat, id, texto]);
+  }
+  return rows.length;
+}
+
+// Alguém abriu a conversa: passa a guardar as mensagens dela e grava o que já está na memória
+export async function ativarCache(jids) {
+  const r = await q('update zap.chats set cached = true where jid = any($1) and not cached returning jid', [jids]);
+  const paraGravar = [];
+  for (const jid of jids) {
+    const mem = memoria.get(jid);
+    if (mem) { paraGravar.push(...mem.values()); totalMemoria -= mem.size; memoria.delete(jid); }
+  }
+  // a última mensagem (guardada no índice) também entra, para a conversa não começar vazia
+  const ult = await q('select jid, last_raw from zap.chats where jid = any($1) and last_raw is not null', [jids]);
+  for (const row of ult.rows) {
+    const m = JSON.parse(row.last_raw, BufferJSON.reviver);
+    const info = infoMensagem(m);
+    if (info) paraGravar.push(linhaDe(m, info, row.jid));
+  }
+  await upsertMensagens(paraGravar);
+  return r.rowCount;
+}
+
+// Pede ao celular mensagens mais antigas de uma conversa e espera elas chegarem (até `ms`)
+export async function buscarNoCelular(chatJid, ms = 10_000) {
+  if (!wa.sock || wa.state !== 'conectado') return 'desconectado';
+  const r = await q('select raw, ts from zap.messages where chat_jid = $1 order by ts asc limit 1', [chatJid]);
+  if (!r.rows[0]) return 'sem_ancora';
+  const ancora = JSON.parse(r.rows[0].raw, BufferJSON.reviver);
+  const chegou = new Promise((resolve) => {
+    const lista = esperandoHistorico.get(chatJid) || [];
+    lista.push(resolve);
+    esperandoHistorico.set(chatJid, lista);
+    setTimeout(() => resolve(false), ms);
+  });
+  await wa.sock.fetchMessageHistory(50, ancora.key, Number(r.rows[0].ts));
+  return (await chegou) ? 'recebido' : 'sem_resposta';
+}
+
+// mensagens têm chave composta (conversa + id)
+async function upsertMensagens(rows) {
+  rows = dedupe(rows, ['chat_jid', 'id']);
+  if (!rows.length) return;
+  for (let i = 0; i < rows.length; i += 200) {
+    const bloco = rows.slice(i, i + 200);
+    const cols = ['chat_jid', 'id', 'from_me', 'sender_jid', 'push_name', 'ts', 'type', 'body', 'raw'];
+    const params = [];
+    const values = bloco.map((r) => '(' + cols.map((c) => { params.push(r[c] ?? null); return '$' + params.length; }).join(',') + ')');
+    await pool.query(
+      `insert into zap.messages (${cols.join(',')}) values ${values.join(',')}
+       on conflict (chat_jid, id) do update set type = excluded.type, body = excluded.body, raw = excluded.raw,
+         push_name = coalesce(excluded.push_name, messages.push_name)`, params);
+  }
+}
+
+// Grupos novos: busca o nome (assunto) uma vez
+const gruposBuscados = new Set();
+async function garantirNomeGrupo(jid) {
+  if (gruposBuscados.has(jid) || !wa.sock) return;
+  gruposBuscados.add(jid);
+  const r = await q('select name from zap.chats where jid = $1', [jid]);
+  if (r.rows[0]?.name) return;
+  try {
+    const meta = await wa.sock.groupMetadata(jid);
+    if (meta?.subject) await q('update zap.chats set name = $2 where jid = $1', [jid, meta.subject]);
+  } catch {}
+}
+
+// Fila: os eventos chegam muito rápido (sincronização de histórico); gravamos em ordem
+let fila = Promise.resolve();
+const enfileirar = (nome, fn) => {
+  fila = fila.then(fn).catch((e) => console.error(`erro ao gravar ${nome}:`, e.message));
+  return fila;
+};
+
+// ---------- Conexão ----------
+let tentativas = 0;
+export async function conectar() {
+  const { state, saveCreds } = await usePgAuthState();
+  const { version } = await fetchLatestBaileysVersion().catch(() => ({ version: undefined }));
+
+  const sock = makeWASocket({
+    version,
+    auth: { creds: state.creds, keys: makeCacheableSignalKeyStore(state.keys, logger) },
+    logger,
+    browser: Browsers.windows('Zap Simples'),
+    markOnlineOnConnect: false, // não aparecer "online" para os contatos
+    syncFullHistory: false,     // histórico recente na conexão; o mais antigo é pedido sob demanda
+    getMessage: async (key) => {
+      const r = await q('select raw from zap.messages where chat_jid = $1 and id = $2', [jidNormalizedUser(key.remoteJid), key.id]);
+      return r.rows[0] ? JSON.parse(r.rows[0].raw, BufferJSON.reviver).message : undefined;
+    },
+  });
+  wa.sock = sock;
+
+  sock.ev.on('creds.update', () => saveCreds().catch((e) => console.error('erro ao salvar sessão:', e.message)));
+
+  sock.ev.on('connection.update', async (u) => {
+    if (u.qr) {
+      wa.state = 'aguardando_qr';
+      wa.qr = await QRCode.toDataURL(u.qr);
+    }
+    if (u.connection === 'open') {
+      tentativas = 0;
+      wa.state = 'conectado';
+      wa.qr = null;
+      wa.me = jidNormalizedUser(sock.user?.id);
+      console.log('WhatsApp conectado como', wa.me);
+    }
+    if (u.connection === 'close') {
+      const code = u.lastDisconnect?.error?.output?.statusCode;
+      if (code === DisconnectReason.loggedOut) {
+        console.warn('Aparelho desconectado no celular: apagando sessão e gerando novo QR');
+        wa.state = 'desconectado: aparelho removido no celular';
+        await limparSessao();
+      } else {
+        wa.state = 'reconectando';
+      }
+      const espera = Math.min(30_000, 2_000 * 2 ** Math.min(tentativas++, 4));
+      setTimeout(() => conectar().catch((e) => console.error('falha ao reconectar:', e.message)), espera);
+    }
+  });
+
+  sock.ev.on('messaging-history.set', ({ chats, contacts, messages, lidPnMappings, syncType, progress }) =>
+    enfileirar('histórico', async () => {
+      if (lidPnMappings?.length) await salvarLidMaps(lidPnMappings);
+      if (contacts?.length) await salvarContatos(contacts);
+      if (chats?.length) await salvarChats(chats, { absoluto: true });
+      // sincronização inicial: só atualiza a lista de conversas/prévias; sob demanda (6): guarda (a conversa foi aberta)
+      const n = await salvarMensagens(messages || [], { usarMemoria: false });
+      avisarHistorico(new Set((messages || []).map((m) => m.key?.remoteJid && jidNormalizedUser(m.key.remoteJid))));
+      // resposta sob demanda vazia = não há mensagens mais antigas: libera quem estava esperando
+      if (syncType === 6 && !messages?.length) avisarHistorico([...esperandoHistorico.keys()]);
+      console.log(`histórico (tipo ${syncType}${progress != null ? `, ${progress}%` : ''}): ${chats?.length || 0} conversas, ${contacts?.length || 0} contatos, ${n} mensagens`);
+    }));
+  sock.ev.on('lid-mapping.update', (m) => enfileirar('lid', () => salvarLidMaps([m])));
+  sock.ev.on('contacts.upsert', (c) => enfileirar('contatos', () => salvarContatos(c)));
+  sock.ev.on('contacts.update', (c) => enfileirar('contatos', () => salvarContatos(c)));
+  sock.ev.on('chats.upsert', (c) => enfileirar('conversas', () => salvarChats(c, { absoluto: true })));
+  sock.ev.on('chats.update', (ups) => enfileirar('conversas', async () => {
+    for (const u of ups) {
+      if (!u.id || ignorarChat(u.id)) continue;
+      const jid = jidNormalizedUser(u.id);
+      if (u.unreadCount === 0) await q('update zap.chats set unread = 0 where jid = $1', [jid]); // lida no celular
+      if (u.name) await q('update zap.chats set name = $2 where jid = $1', [jid, u.name]);
+    }
+  }));
+  sock.ev.on('groups.update', (gs) => enfileirar('grupos', async () => {
+    for (const g of gs) if (g.id && g.subject) await q('update zap.chats set name = $2 where jid = $1', [jidNormalizedUser(g.id), g.subject]);
+  }));
+  sock.ev.on('messages.upsert', ({ messages, type }) =>
+    enfileirar('mensagens', () => salvarMensagens(messages, { novas: type === 'notify' })));
+
+  return sock;
+}
+
+// ---------- Ações usadas pela API ----------
+export async function telefoneDe(jid) {
+  if (!jid) return null;
+  if (jid.endsWith('@s.whatsapp.net')) return '+' + jid.split('@')[0];
+  if (isLidUser(jid)) {
+    const r = await q('select pn from zap.lid_map where lid = $1', [jid]);
+    let pn = r.rows[0]?.pn;
+    if (!pn && wa.sock?.signalRepository?.lidMapping) {
+      pn = await wa.sock.signalRepository.lidMapping.getPNForLID(jid).catch(() => null);
+      if (pn) await salvarLidMaps([{ lid: jid, pn }]);
+    }
+    return pn ? '+' + jidNormalizedUser(pn).split('@')[0] : null;
+  }
+  return null;
+}
+
+export async function baixarMidia(raw) {
+  const m = JSON.parse(raw, BufferJSON.reviver);
+  const content = normalizeMessageContent(m.message);
+  const ct = getContentType(content);
+  let c = content[ct];
+  if (ct === 'documentWithCaptionMessage') c = c.message?.documentMessage;
+  let buffer;
+  try {
+    buffer = await downloadMediaMessage(m, 'buffer', {}, { logger, reuploadRequest: wa.sock.updateMediaMessage });
+  } catch (e) {
+    // Link do arquivo expirou: pede ao celular para reenviar a mídia e tenta de novo.
+    // (o Baileys deveria fazer isso sozinho, mas confere o código de erro no campo errado)
+    const status = e?.output?.statusCode ?? e?.status;
+    if (![403, 404, 410].includes(status)) throw e;
+    const atualizada = await Promise.race([
+      wa.sock.updateMediaMessage(m),
+      new Promise((_, rej) => setTimeout(() => rej(new Error('o celular não reenviou a mídia a tempo')), 20_000)),
+    ]);
+    buffer = await downloadMediaMessage(atualizada, 'buffer', {});
+    // guarda o link novo para a próxima vez
+    q('update zap.messages set raw = $3 where chat_jid = $1 and id = $2',
+      [jidNormalizedUser(m.key.remoteJid), m.key.id, JSON.stringify(atualizada, semMiniatura)]).catch(() => {});
+  }
+  return { buffer, mimetype: c?.mimetype || 'application/octet-stream', filename: c?.fileName || null };
+}
+
+export { pool };

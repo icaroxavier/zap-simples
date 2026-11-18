@@ -5,16 +5,25 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Zap Simples</title>
 <style>
-  body { font-family: system-ui, sans-serif; max-width: 720px; margin: 20px auto; padding: 0 16px; }
+  :root { color-scheme: light; }
+  body { font-family: system-ui, sans-serif; max-width: 760px; margin: 20px auto; padding: 0 16px; background: #fff; color: #111; }
   button { margin: 2px; cursor: pointer; }
-  button:disabled { cursor: wait; opacity: .6; }
+  button:disabled { cursor: not-allowed; opacity: .6; }
   input, textarea { padding: 6px; box-sizing: border-box; }
   .item { border: 1px solid #ccc; border-radius: 6px; padding: 8px; margin: 6px 0; }
-  .msg { padding: 4px 8px; margin: 3px 0; border-radius: 6px; background: #eee; white-space: pre-wrap; }
+  .previa { color: #444; margin: 2px 0 4px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .msg { padding: 4px 8px; margin: 3px 0; border-radius: 6px; background: #eee; white-space: pre-wrap; overflow-wrap: anywhere; }
   .msg.mim { background: #d9fdd3; margin-left: 40px; }
+  .autor { font-size: 12px; font-weight: 600; color: #0b6e4f; }
+  .tag { display: inline-block; font-size: 11px; padding: 0 6px; border-radius: 8px; background: #dde; color: #335; margin-right: 4px; }
+  .tag.aviso { background: #fff3cd; color: #7a5b00; }
+  .midia img, .midia video { max-width: 260px; max-height: 260px; display: block; margin-top: 4px; border-radius: 4px; }
   small, .info { color: #666; }
   .erro { color: #b00020; background: #fdecee; border: 1px solid #f5c2c7; border-radius: 6px; padding: 6px 8px; margin: 6px 0; }
   .ok { color: #1b7a2f; }
+  .banner { background: #fff3cd; border: 1px solid #e8d48b; border-radius: 6px; padding: 6px 8px; margin: 6px 0; }
+  .confirma { background: #f4f8ff; border: 1px solid #b6c8ef; border-radius: 6px; padding: 8px; margin-top: 6px; }
+  .confirma pre { white-space: pre-wrap; background: #fff; border: 1px solid #ddd; padding: 6px; border-radius: 4px; margin: 4px 0; }
   .loading::before { content: ''; display: inline-block; width: 12px; height: 12px; margin-right: 6px; vertical-align: -2px;
     border: 2px solid #999; border-top-color: transparent; border-radius: 50%; animation: gira .8s linear infinite; }
   @keyframes gira { to { transform: rotate(360deg); } }
@@ -28,6 +37,7 @@
   <form onsubmit="login(event)">
     <input id="user" placeholder="usuário" autocomplete="username">
     <input id="pass" type="password" placeholder="senha" autocomplete="current-password">
+    <input id="codigo" class="hidden" placeholder="código 2FA (6 dígitos)" inputmode="numeric" autocomplete="one-time-code" size="20">
     <button id="btnLogin">Entrar</button>
   </form>
   <div id="loginStatus"></div>
@@ -35,6 +45,7 @@
 
 <div id="app" class="hidden">
   <p>Status: <b id="state">…</b> <button onclick="logout()">Sair</button></p>
+  <div id="bannerLeitura" class="banner hidden">🔒 Modo só leitura: envio de mensagens desativado.</div>
   <img id="qr" class="hidden" width="260" alt="QR Code">
 
   <form onsubmit="event.preventDefault(); buscar('contacts')">
@@ -44,13 +55,19 @@
   </form>
   <p>
     <input id="numero" placeholder="enviar para número (ex: 5511999999999)">
-    <button onclick="abrirEnvio({numero: v('numero')}, v('numero'))">Mandar msg p/ número</button>
+    <button class="enviar" onclick="abrirEnvio({numero: v('numero')}, v('numero'))">Mandar msg p/ número</button>
   </p>
 
   <div id="envio" class="item hidden">
     Para: <b id="envioPara"></b><br>
     <textarea id="texto" rows="3" style="width:100%"></textarea><br>
-    <button id="btnEnviar" onclick="enviar()">Enviar</button> <button onclick="hide('envio')">Cancelar</button>
+    <button id="btnRevisar" onclick="revisar()">Revisar envio</button> <button onclick="fecharEnvio()">Cancelar</button>
+    <div id="confirma" class="confirma hidden">
+      <b>Confirmar envio?</b><br>
+      Destinatário: <b id="cfNome"></b> <span id="cfTel"></span><br>
+      Mensagem:<pre id="cfTexto"></pre>
+      <button id="btnEnviar" onclick="enviar()">Confirmar e enviar</button> <button onclick="hide('confirma')">Voltar e editar</button>
+    </div>
     <div id="envioStatus"></div>
   </div>
 
@@ -69,6 +86,14 @@ const hide = (id) => $(id).classList.add('hidden');
 const show = (id) => $(id).classList.remove('hidden');
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const el = (tag, props = {}, ...filhos) => { const e = Object.assign(document.createElement(tag), props); e.append(...filhos); return e; };
+const quando = (iso) => {
+  if (!iso) return '';
+  const d = new Date(iso), hoje = new Date();
+  return d.toDateString() === hoje.toDateString()
+    ? 'hoje ' + d.toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' })
+    : d.toLocaleString('pt-BR', { day: '2-digit', month: '2-digit', year: '2-digit', hour: '2-digit', minute: '2-digit' });
+};
+let somenteLeitura = false;
 
 // Mostra estado numa "caixinha" de status: carregando, erro ou sucesso
 function status(box, tipo, texto = '') {
@@ -99,17 +124,22 @@ async function api(path, opts = {}) {
     throw new Error('sem conexão com o servidor');
   }
   const data = await r.json().catch(() => ({}));
-  if (r.status === 401 && path !== '/login') { show('login'); hide('app'); throw new Error('login'); }
+  if (r.status === 401 && path !== '/login') { mostrarLogin(); throw new Error('login'); }
   if (r.status === 503) throw new Error('WhatsApp ainda não está conectado (' + (data.state || '?') + ')');
   if (!r.ok) throw new Error(data.erro || `HTTP ${r.status}`);
   return data;
 }
 
+async function mostrarLogin() {
+  show('login'); hide('app');
+  const info = await fetch('/auth-info').then((r) => r.json()).catch(() => ({}));
+  $('codigo').classList.toggle('hidden', !info.doisFatores);
+}
 async function login(ev) {
   ev.preventDefault();
   try {
     await comLoading($('btnLogin'), $('loginStatus'), 'Entrando…', () =>
-      api('/login', { method: 'POST', body: JSON.stringify({ user: v('user'), pass: $('pass').value }) }));
+      api('/login', { method: 'POST', body: JSON.stringify({ user: v('user'), pass: $('pass').value, codigo: v('codigo') }) }));
     status($('loginStatus'), 'info');
     hide('login'); show('app'); poll();
   } catch {}
@@ -124,6 +154,9 @@ async function poll() {
     $('state').textContent = s.state;
     $('state').style.color = s.state === 'conectado' ? '#1b7a2f' : '';
     if (s.qr) { $('qr').src = s.qr; show('qr'); } else hide('qr');
+    somenteLeitura = !!s.somenteLeitura;
+    $('bannerLeitura').classList.toggle('hidden', !somenteLeitura);
+    document.querySelectorAll('.enviar').forEach((b) => { b.disabled = somenteLeitura; b.title = somenteLeitura ? 'modo só leitura' : ''; });
     show('app'); hide('login');
   } catch (e) {
     if (e.message === 'login') return;
@@ -151,7 +184,9 @@ async function carregarPagina(btn) {
       api(`/api/${tipo}?q=${encodeURIComponent(q)}&limit=${POR_PAGINA}&offset=${offset}`));
     for (const c of r.itens) $('resultado').append(cartao(c));
     const mostrados = offset + r.itens.length;
-    status($('buscaStatus'), 'info', r.total ? `Mostrando ${mostrados} de ${r.total} ${nome}` : `Nenhum resultado para "${q}"`);
+    status($('buscaStatus'), 'info', r.total
+      ? `Mostrando ${mostrados} de ${r.total} ${nome} (mais recentes primeiro)`
+      : `Nenhum resultado para "${q}"`);
     busca.offset = r.proximoOffset ?? mostrados;
     $('maisResultados').classList.toggle('hidden', !r.temMais);
   } catch {}
@@ -160,16 +195,23 @@ $('maisResultados').onclick = (e) => carregarPagina(e.target);
 
 function cartao(c) {
   const div = el('div', { className: 'item' });
-  div.innerHTML = `<b>${esc(c.nome)}</b> <small>${esc(c.numero || c.id)}${c.grupo ? ' · grupo' : ''}${c.naoLidas ? ' · ' + c.naoLidas + ' não lidas' : ''}</small><br>`;
+  const um = c.ultimaMensagem;
+  const data = um?.data || c.ultimaConversa;
+  div.innerHTML =
+    `<b>${esc(c.nome || c.telefone || 'sem nome')}</b> ` +
+    `<small>${c.grupo ? 'grupo' : esc(c.telefone || 'telefone desconhecido')}` +
+    `${data ? ' · ' + quando(data) : ''}${c.naoLidas ? ' · <b>' + c.naoLidas + ' não lidas</b>' : ''}</small>` +
+    (um?.previa != null ? `<div class="previa">${um.deMim ? 'Você: ' : ''}${esc(um.previa)}</div>` : '<br>');
   const msgs = el('div');
   const msgsStatus = el('div', { className: 'hidden' });
   const mais = el('button', { textContent: 'Carregar mensagens mais antigas', className: 'hidden' });
-  const estado = { offset: 0 };
+  const estado = { offset: 0, grupo: c.grupo };
   const ler = el('button', { textContent: 'Ler mensagens' });
   ler.onclick = () => { msgs.innerHTML = ''; estado.offset = 0; lerMsgs(c.id, ler, msgs, msgsStatus, mais, estado); };
   mais.onclick = () => lerMsgs(c.id, mais, msgs, msgsStatus, mais, estado);
-  const mandar = el('button', { textContent: 'Mandar msg', onclick: () => abrirEnvio({ id: c.id }, c.nome) });
-  div.append(ler, mandar, mais, msgsStatus, msgs);
+  const mandar = el('button', { textContent: 'Mandar msg', className: 'enviar', disabled: somenteLeitura,
+    onclick: () => abrirEnvio({ id: c.id }, `${c.nome || ''} ${c.telefone ? '(' + c.telefone + ')' : ''}`.trim()) });
+  div.append(ler, mandar, msgsStatus, mais, msgs);
   return div;
 }
 
@@ -177,31 +219,104 @@ async function lerMsgs(id, btn, box, boxStatus, mais, estado) {
   try {
     const r = await comLoading(btn, boxStatus, 'Carregando mensagens…', () =>
       api(`/api/messages?id=${encodeURIComponent(id)}&limit=${MSGS_POR_PAGINA}&offset=${estado.offset}`));
-    const html = r.itens.map((m) =>
-      `<div class="msg ${m.deMim ? 'mim' : ''}">${esc(m.texto)} <small>${new Date(m.data).toLocaleString('pt-BR')}</small></div>`).join('');
-    box.insertAdjacentHTML('afterbegin', html); // as mais antigas entram em cima
-    status(boxStatus, 'info', box.children.length ? '' : 'Sem mensagens nesta conversa');
+    const frag = document.createDocumentFragment();
+    r.itens.forEach((m) => frag.append(renderMsg(m, estado.grupo)));
+    box.prepend(frag); // as mais antigas entram em cima
+    status(boxStatus, 'info', r.aviso || (box.children.length ? '' : 'Sem mensagens nesta conversa'));
     estado.offset = r.proximoOffset ?? estado.offset;
     mais.classList.toggle('hidden', !r.temMais);
   } catch {}
 }
 
-// ---------- Envio ----------
+const BOTAO_MIDIA = { image: 'Ver imagem', sticker: 'Ver figurinha', video: 'Ver vídeo', audio: 'Ouvir áudio', ptt: 'Ouvir áudio', document: 'Abrir documento' };
+
+function renderMsg(m, grupo) {
+  const d = el('div', { className: 'msg' + (m.deMim ? ' mim' : '') });
+  if (!m.deMim && (grupo || m.autor?.nome)) {
+    const a = m.autor || {};
+    d.append(el('div', { className: 'autor', textContent: [a.nome, a.telefone].filter(Boolean).join(' · ') || a.id || 'desconhecido' }));
+  }
+  if (m.encaminhada) d.append(el('span', { className: 'tag', textContent: 'encaminhada' }));
+  if (m.respondendo) d.append(el('span', { className: 'tag', textContent: 'resposta' }));
+  if (m.tipo !== 'chat') d.append(el('span', { className: 'tag' + (m.suportado ? '' : ' aviso'), textContent: m.tipoRotulo }));
+  if (!m.suportado) d.append(el('i', { textContent: `tipo de mensagem "${m.tipo}" ainda não suportado; veja no celular. ` }));
+
+  if (m.texto) d.append(document.createTextNode(m.texto + ' '));
+  if (m.midia) d.append(blocoMidia(m));
+  if (m.localizacao) {
+    const { lat, lng, nome } = m.localizacao;
+    d.append(el('a', { href: `https://www.google.com/maps?q=${lat},${lng}`, target: '_blank', rel: 'noopener', textContent: '📍 ' + (nome || `${lat}, ${lng}`) }), ' ');
+  }
+  if (m.contatos) d.append(document.createTextNode('👤 ' + m.contatos.map((c) => `${c.nome || '?'} ${c.telefones.join(', ')}`).join(' | ') + ' '));
+  if (m.enquete) d.append(document.createTextNode(`📊 ${m.enquete.pergunta}\n` + m.enquete.opcoes.map((o) => '  ◦ ' + o).join('\n') + '\n(votar ainda não é suportado) '));
+  if (m.tipo === 'revoked') d.append(el('i', { textContent: 'esta mensagem foi apagada ' }));
+  d.append(el('small', { textContent: quando(m.data) }));
+  return d;
+}
+
+function blocoMidia(m) {
+  const box = el('div', { className: 'midia' });
+  if (!m.midia.disponivel) { box.append(el('i', { textContent: 'mídia indisponível' })); return box; }
+  const extra = [m.midia.nomeArquivo, m.midia.duracaoSeg ? m.midia.duracaoSeg + 's' : ''].filter(Boolean).join(' · ');
+  const btn = el('button', { textContent: (BOTAO_MIDIA[m.tipo] || 'Abrir mídia') + (extra ? ` (${extra})` : '') });
+  const st = el('div', { className: 'hidden' });
+  btn.onclick = async () => {
+    try {
+      const blob = await comLoading(btn, st, 'Baixando mídia…', async () => {
+        const r = await fetch(m.midia.url);
+        if (!r.ok) throw new Error((await r.json().catch(() => ({}))).erro || `HTTP ${r.status}`);
+        return r.blob();
+      });
+      status(st, 'info');
+      const url = URL.createObjectURL(blob);
+      const tipo = blob.type || m.midia.mimetype || '';
+      let player;
+      if (tipo.startsWith('image/')) player = el('img', { src: url, alt: m.tipoRotulo });
+      else if (tipo.startsWith('video/')) player = el('video', { src: url, controls: true });
+      else if (tipo.startsWith('audio/')) player = el('audio', { src: url, controls: true });
+      else player = el('a', { href: url, download: m.midia.nomeArquivo || 'arquivo', textContent: '⬇ Baixar ' + (m.midia.nomeArquivo || 'arquivo') });
+      btn.replaceWith(player);
+    } catch {}
+  };
+  box.append(btn, st);
+  return box;
+}
+
+// ---------- Envio (com confirmação) ----------
 let destino = null;
 function abrirEnvio(dest, nome) {
+  if (somenteLeitura) { status($('buscaStatus'), 'erro', 'Modo só leitura: envio desativado'); return; }
   if (!nome) { status($('buscaStatus'), 'erro', 'Digite um número antes de mandar mensagem'); return; }
   destino = dest;
   $('envioPara').textContent = nome;
   $('texto').value = '';
+  hide('confirma');
   status($('envioStatus'), 'info');
   show('envio'); $('texto').focus();
 }
-async function enviar() {
+function fecharEnvio() { hide('envio'); hide('confirma'); destino = null; }
+
+// Passo 1: confere quem é o destinatário de verdade (nome + telefone) e mostra para confirmar
+async function revisar() {
   if (!$('texto').value.trim()) { status($('envioStatus'), 'erro', 'Escreva a mensagem'); return; }
   try {
-    await comLoading($('btnEnviar'), $('envioStatus'), 'Enviando…', () =>
-      api('/api/send', { method: 'POST', body: JSON.stringify({ ...destino, texto: $('texto').value }) }));
-    status($('envioStatus'), 'ok', 'Enviado ✔');
+    const qs = destino.id ? 'id=' + encodeURIComponent(destino.id) : 'numero=' + encodeURIComponent(destino.numero);
+    const d = await comLoading($('btnRevisar'), $('envioStatus'), 'Conferindo destinatário…', () => api('/api/recipient?' + qs));
+    destino = { id: d.id };
+    $('cfNome').textContent = d.nome || '(sem nome salvo)';
+    $('cfTel').textContent = d.grupo ? '(grupo)' : d.telefone ? '· ' + d.telefone : '· telefone desconhecido';
+    $('cfTexto').textContent = $('texto').value;
+    status($('envioStatus'), 'info');
+    show('confirma');
+  } catch {}
+}
+// Passo 2: envia de fato
+async function enviar() {
+  try {
+    const r = await comLoading($('btnEnviar'), $('envioStatus'), 'Enviando…', () =>
+      api('/api/send', { method: 'POST', body: JSON.stringify({ ...destino, texto: $('cfTexto').textContent }) }));
+    hide('confirma');
+    status($('envioStatus'), 'ok', `Enviado ✔ para ${r.destino.nome || ''} ${r.destino.telefone || ''}`.trim());
     $('texto').value = '';
   } catch {}
 }

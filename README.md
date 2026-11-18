@@ -1,19 +1,33 @@
 # Zap Simples
 
 Painel mínimo para ler e mandar mensagens do seu WhatsApp pessoal, com uma API para outra IA usar.
-Usa `whatsapp-web.js` (não oficial: conecta como "dispositivo vinculado", igual ao WhatsApp Web).
+
+- **WhatsApp**: [Baileys](https://github.com/WhiskeySockets/Baileys) (sem navegador; conecta como "dispositivo vinculado").
+- **Banco**: Postgres (Supabase), schema `zap`.
+- **Hospedagem**: Render (serviço Node sempre ligado).
 
 > ⚠️ Não oficial = viola os Termos do WhatsApp. Uso pessoal e em volume baixo costuma ser ok, mas existe risco de ban.
 
-## Rodar
+## O que fica salvo
+
+| Sempre | Só quando alguém abre a conversa |
+|---|---|
+| Sessão do WhatsApp (`zap.auth`) | Mensagens daquela conversa (`zap.messages`) |
+| Contatos: nome e telefone (`zap.contacts`, `zap.lid_map`) | |
+| Índice de conversas: nome, data, prévia e última mensagem (`zap.chats`) | |
+
+- Conversas nunca abertas: as mensagens novas ficam só na memória (até 5.000), e a prévia no índice é atualizada a cada mensagem (inclusive apagadas e editadas).
+- Ao abrir uma conversa, o servidor passa a guardar as mensagens dela. Se faltar histórico, pede ao celular as mais antigas e espera até 10 s.
+- Envios ficam registrados em `zap.send_log`.
+
+## Rodar localmente
 
 1. `npm install`
-2. Copie `.env.example` para `.env` e defina `APP_USER`, `APP_PASS` e `API_KEY`
-3. `npm start` → abra http://localhost:3000
-4. Faça login e escaneie o QR Code no celular: **WhatsApp → Dispositivos conectados → Conectar dispositivo**
+2. Crie `.env` (veja `.env.example`): `APP_USER`, `APP_PASS`, `API_KEY`, `DATABASE_URL`
+3. `npm run dev` → http://localhost:3000
+4. Faça login e escaneie o QR: **WhatsApp → Dispositivos conectados → Conectar dispositivo**
 
-A sessão fica salva em `~/.zap-simples/session` (não precisa escanear de novo).
-Para desconectar: remova o dispositivo no celular, ou apague essa pasta.
+A sessão fica no banco: o mesmo login serve local e na Render, **mas nunca rode os dois ao mesmo tempo** (o WhatsApp derruba uma das conexões).
 
 ## API (para a outra IA)
 
@@ -21,25 +35,25 @@ Mande o header `x-api-key: <API_KEY>` em todas as chamadas.
 
 | Ação | Chamada |
 |---|---|
-| Status / QR | `GET /api/status` |
-| Conversas recentes | `GET /api/chats?q=nome&limit=10&offset=0` |
-| Buscar contatos | `GET /api/contacts?q=joao&limit=10&offset=0` |
-| Ler mensagens | `GET /api/messages?id=5511999999999@c.us&limit=20&offset=0` (offset=20 traz as 20 anteriores) |
-| Enviar | `POST /api/send` com `{"id":"...@c.us","texto":"oi"}` ou `{"numero":"5511999999999","texto":"oi"}` |
+| Status / QR | `GET /api/status` (inclui `somenteLeitura`) |
+| Conversas (mais recentes primeiro) | `GET /api/chats?q=nome&limit=10&offset=0` |
+| Buscar contatos (quem conversou por último primeiro) | `GET /api/contacts?q=joao&limit=10&offset=0` |
+| Ler mensagens | `GET /api/messages?id=<id da conversa ou contato>&limit=20&offset=0` |
+| Baixar mídia | `GET /api/media?chat=...&id=...` (a URL já vem pronta em `midia.url`) |
+| Conferir destinatário | `GET /api/recipient?id=...` ou `?numero=5511...` → nome e telefone real |
+| Enviar | `POST /api/send` com `{"id":"...","texto":"oi"}` ou `{"numero":"5511999999999","texto":"oi"}` |
 
-Listas são paginadas e respondem `{ itens, temMais, proximoOffset }` (contatos e conversas também trazem `total`). Limites: 50 por página nas buscas, 100 nas mensagens, até 500 mensagens por conversa.
+- Listas paginadas: `{ itens, total, temMais, proximoOffset }`. Limites: 50 por página nas buscas, 100 nas mensagens.
+- Telefone real (`+55...`) em conversas, autores e destinatários, mesmo quando o WhatsApp usa `@lid`.
+- Mensagens trazem `autor`, `tipo`/`tipoRotulo`, `suportado` e, conforme o tipo, `midia`, `localizacao`, `contatos` ou `enquete`. Pode vir `aviso` (ex.: celular não respondeu a tempo).
 
-Exemplo:
+## Segurança
 
-```bash
-curl -H "x-api-key: SUA_CHAVE" "http://localhost:3000/api/contacts?q=maria"
-curl -X POST -H "x-api-key: SUA_CHAVE" -H "Content-Type: application/json" -d '{"numero":"5511999999999","texto":"oi"}' http://localhost:3000/api/send
-```
+- **Limite de login**: 5 erros por IP a cada 15 min (e 30 no total) bloqueiam por 15 min.
+- **Modo só leitura**: `READ_ONLY=true` nas variáveis de ambiente.
+- **2FA**: `node ativar-2fa.js` gera o segredo; coloque `TOTP_SECRET` nas variáveis de ambiente. A chave de API continua funcionando sem 2FA.
 
-Todo envio fica registrado em `envios.log` (data, origem `web`/`api`, destino e texto).
+## Limitações conhecidas
 
-## Notas técnicas (Windows)
-
-- Usa o Chrome/Edge já instalado (ou `CHROME_PATH`).
-- A sessão fica num caminho curto porque caminhos com mais de 260 caracteres quebram o banco do WhatsApp Web.
-- Se o WhatsApp Web abrir a nova página `/login/` (que a lib ainda não suporta), o servidor limpa os dados e recarrega sozinho.
+- Mídia antiga (semanas/meses) pode não abrir: o link do WhatsApp expira e o pedido de reenvio ao celular às vezes falha.
+- Enquetes: mostra pergunta e opções; votar não é suportado.

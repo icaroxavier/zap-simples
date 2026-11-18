@@ -1,92 +1,22 @@
 import express from 'express';
 import crypto from 'node:crypto';
-import fs from 'node:fs';
-import os from 'node:os';
-import path from 'node:path';
-import QRCode from 'qrcode';
-import pkg from 'whatsapp-web.js';
-const { Client, NoAuth } = pkg;
+import { BufferJSON, isJidGroup, jidNormalizedUser } from 'baileys';
+import { q } from './db.js';
+import { verificarTotp } from './totp.js';
+import { ativarCache, baixarMidia, buscarNoCelular, conectar, infoMensagem, previa, telefoneDe, wa } from './wa.js';
 
 const { APP_USER, APP_PASS, API_KEY, PORT = 3000 } = process.env;
 if (!APP_USER || !APP_PASS || !API_KEY) {
-  console.error('Defina APP_USER, APP_PASS e API_KEY no arquivo .env');
+  console.error('Defina APP_USER, APP_PASS e API_KEY no .env');
   process.exit(1);
 }
-
-// erros soltos do Puppeteer não devem derrubar o servidor inteiro
 process.on('unhandledRejection', (e) => console.error('erro não tratado:', e?.message || e));
 
-// ---------- WhatsApp ----------
-// Caminho curto de propósito: no Windows, caminhos > 260 caracteres quebram o banco do WhatsApp Web
-const LOG_FILE = process.env.LOG_FILE || 'envios.log';
-const SESSION_DIR = process.env.SESSION_DIR || path.join(os.homedir(), '.zap-simples', 'session');
-let state = 'iniciando';
-let qrDataUrl = null;
+conectar().catch((e) => { console.error('falha ao iniciar WhatsApp:', e); wa.state = 'erro: ' + e.message; });
 
-// Usa o Chrome/Edge já instalado (ou CHROME_PATH no .env); se nada for achado, usa o Chromium do Puppeteer
-const browserPath = [
-  process.env.CHROME_PATH,
-  'C:/Program Files/Google/Chrome/Application/chrome.exe',
-  'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe',
-  '/usr/bin/chromium', '/usr/bin/google-chrome',
-].find((p) => p && fs.existsSync(p));
-
-let wa;
-function criarCliente() {
-  const c = new Client({
-    // A sessão fica num perfil do Chrome (não precisa ler o QR de novo a cada vez).
-    // Obs.: LocalAuth da lib quebra no Windows (tenta apagar a pasta com o Chrome aberto -> EBUSY)
-    authStrategy: new NoAuth(),
-    puppeteer: { headless: true, executablePath: browserPath, userDataDir: SESSION_DIR, args: ['--no-sandbox', '--disable-dev-shm-usage', '--disable-gpu'] },
-    // o padrão da lib é um Chrome 101 antigo, que o WhatsApp Web atual não aceita direito
-    userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36',
-    authTimeoutMs: 90000,
-  });
-  c.on('qr', async (qr) => { state = 'aguardando_qr'; qrDataUrl = await QRCode.toDataURL(qr); });
-  c.on('authenticated', () => { state = 'autenticado'; qrDataUrl = null; });
-  c.on('ready', () => { state = 'conectado'; qrDataUrl = null; console.log('WhatsApp conectado'); });
-  c.on('auth_failure', (m) => { state = 'falha_auth: ' + m; });
-  c.on('disconnected', (r) => { state = 'desconectado: ' + r; });
-  return c;
-}
-
-async function iniciarWhatsApp() {
-  wa = criarCliente();
-  state = 'iniciando';
-  try {
-    await wa.initialize();
-  } catch (e) {
-    // O WhatsApp Web recarrega a página no início; a própria lib refaz a injeção sozinha.
-    if (String(e?.message).includes('Execution context was destroyed')) return;
-    state = 'erro ao iniciar, tentando de novo em 10s: ' + (e?.message || e);
-    console.error(state);
-    try { await wa.destroy(); } catch {}
-    setTimeout(iniciarWhatsApp, 10000);
-  }
-}
-iniciarWhatsApp();
-
-// O WhatsApp Web às vezes manda um perfil deslogado para a nova página /login/, que a lib
-// ainda não reconhece (fica esperando para sempre). Nessa página não há sessão a perder,
-// então limpamos os dados do site e voltamos para a página principal, onde o QR funciona.
-setInterval(async () => {
-  const page = wa?.pupPage;
-  if (!page || state === 'conectado' || !page.url().includes('web.whatsapp.com/login')) return;
-  try {
-    console.log('Página /login/ detectada: limpando dados do WhatsApp Web e recarregando');
-    const cdp = await page.createCDPSession();
-    for (const origin of ['https://web.whatsapp.com', 'https://www.whatsapp.com', 'https://whatsapp.com']) {
-      await cdp.send('Storage.clearDataForOrigin', { origin, storageTypes: 'all' });
-    }
-    await cdp.send('Network.clearBrowserCookies'); // este Chrome é só do app, não afeta o seu navegador
-    await cdp.detach();
-    await page.goto('https://web.whatsapp.com/', { waitUntil: 'load' });
-  } catch (e) {
-    console.error('falha ao sair de /login/:', e.message);
-  }
-}, 5000);
-
-// ---------- Auth (login único + chave de API) ----------
+// ---------- Auth (login único + chave de API + 2FA opcional) ----------
+const TOTP_SECRET = process.env.TOTP_SECRET || '';
+const SOMENTE_LEITURA = /^(1|true|sim|yes)$/i.test(process.env.READ_ONLY || '');
 const sessions = new Set();
 const safeEq = (a = '', b = '') => {
   const x = Buffer.from(String(a)), y = Buffer.from(String(b));
@@ -94,29 +24,61 @@ const safeEq = (a = '', b = '') => {
 };
 const cookieToken = (req) => /(?:^|;\s*)sid=([a-f0-9]+)/.exec(req.headers.cookie || '')?.[1];
 
+// Limite de tentativas: 5 erros por IP a cada 15 min; 30 erros no total trava o login por 15 min
+const JANELA = 15 * 60_000;
+const falhas = new Map();
+let falhasGlobais = [];
+const ipDe = (req) => req.get('cf-connecting-ip') || req.ip;
+function tentativas(ip) {
+  const agora = Date.now();
+  falhasGlobais = falhasGlobais.filter((t) => agora - t < JANELA);
+  const lista = (falhas.get(ip) || []).filter((t) => agora - t < JANELA);
+  falhas.set(ip, lista);
+  if (falhasGlobais.length >= 30) return { bloqueado: true, ate: falhasGlobais[0] + JANELA };
+  if (lista.length >= 5) return { bloqueado: true, ate: lista[0] + JANELA };
+  return { bloqueado: false, restantes: 5 - lista.length };
+}
+
 function auth(req, res, next) {
   if (safeEq(req.get('x-api-key'), API_KEY)) return next();
   if (sessions.has(cookieToken(req))) return next();
   res.status(401).json({ erro: 'não autenticado' });
 }
-function needReady(req, res, next) {
-  if (state !== 'conectado') return res.status(503).json({ erro: 'WhatsApp não conectado', state });
+function precisaConexao(req, res, next) {
+  if (wa.state !== 'conectado') return res.status(503).json({ erro: 'WhatsApp não conectado', state: wa.state });
   next();
 }
 
 const app = express();
 app.set('trust proxy', 1); // atrás do proxy HTTPS da Render
 app.use(express.json());
-app.use(express.urlencoded({ extended: false }));
+
+app.get('/auth-info', (req, res) => res.json({ doisFatores: !!TOTP_SECRET }));
+app.get('/healthz', (req, res) => res.json({ ok: true }));
 
 app.post('/login', (req, res) => {
-  if (safeEq(req.body.user, APP_USER) && safeEq(req.body.pass, APP_PASS)) {
-    const t = crypto.randomBytes(24).toString('hex');
-    sessions.add(t);
-    res.setHeader('Set-Cookie', `sid=${t}; HttpOnly; SameSite=Strict; Path=/${req.secure ? '; Secure' : ''}`);
+  const ip = ipDe(req);
+  const t = tentativas(ip);
+  if (t.bloqueado) {
+    return res.status(429).json({ erro: `muitas tentativas erradas, tente de novo em ${Math.ceil((t.ate - Date.now()) / 60_000)} min` });
+  }
+  const okSenha = safeEq(req.body.user, APP_USER) && safeEq(req.body.pass, APP_PASS);
+  const okTotp = !TOTP_SECRET || verificarTotp(TOTP_SECRET, req.body.codigo);
+  if (okSenha && okTotp) {
+    falhas.delete(ip);
+    const token = crypto.randomBytes(24).toString('hex');
+    sessions.add(token);
+    res.setHeader('Set-Cookie', `sid=${token}; HttpOnly; SameSite=Strict; Path=/${req.secure ? '; Secure' : ''}`);
     return res.json({ ok: true });
   }
-  res.status(401).json({ erro: 'usuário ou senha inválidos' });
+  falhas.get(ip).push(Date.now());
+  falhasGlobais.push(Date.now());
+  console.warn(`login falhou (ip ${ip})`);
+  const r = tentativas(ip);
+  const qual = okSenha ? 'código 2FA inválido' : 'usuário ou senha inválidos';
+  res.status(r.bloqueado ? 429 : 401).json({
+    erro: r.bloqueado ? `${qual}; login bloqueado por 15 min` : `${qual} (${r.restantes} ${r.restantes === 1 ? 'tentativa restante' : 'tentativas restantes'})`,
+  });
 });
 app.post('/logout', (req, res) => {
   sessions.delete(cookieToken(req));
@@ -127,80 +89,245 @@ app.post('/logout', (req, res) => {
 app.get('/', (req, res) => res.sendFile('index.html', { root: import.meta.dirname }));
 
 // ---------- API (usada pela página e pela outra IA) ----------
-app.get('/api/status', auth, (req, res) => res.json({ state, qr: qrDataUrl }));
+app.get('/api/status', auth, (req, res) => res.json({ state: wa.state, qr: wa.qr, somenteLeitura: SOMENTE_LEITURA }));
 
-// Paginação: ?limit= (padrão 10, máx 50) e ?offset= (padrão 0).
-// Resposta: { itens, total, temMais, proximoOffset }
-function paginar(lista, req) {
-  const limit = Math.min(Math.max(Number(req.query.limit) || 10, 1), 50);
-  const offset = Math.max(Number(req.query.offset) || 0, 0);
-  const itens = lista.slice(offset, offset + limit);
-  const temMais = offset + limit < lista.length;
-  return { itens, total: lista.length, temMais, proximoOffset: temMais ? offset + limit : null };
+const pag = (req, padrao, max) => ({
+  limit: Math.min(Math.max(Number(req.query.limit) || padrao, 1), max),
+  offset: Math.max(Number(req.query.offset) || 0, 0),
+});
+const iso = (s) => (s ? new Date(Number(s) * 1000).toISOString() : null);
+const tel = (d) => (d ? '+' + d : null);
+const resposta = (itens, total, { limit, offset }) => {
+  const temMais = offset + limit < total;
+  return { itens, total, temMais, proximoOffset: temMais ? offset + limit : null };
+};
+
+// Conversas, da mais recente para a mais antiga. ?q= filtra por nome ou número
+app.get('/api/chats', auth, async (req, res) => {
+  const p = pag(req, 10, 50);
+  const texto = (req.query.q || '').trim();
+  const dig = texto.replace(/\D/g, '');
+  const r = await q(
+    `select *, count(*) over() as total from zap.chat_view
+     where ($1 = '' or display_name ilike '%' || $1 || '%' or ($2 <> '' and phone like '%' || $2 || '%'))
+     order by last_ts desc nulls last limit $3 offset $4`,
+    [texto, dig, p.limit, p.offset]);
+  const total = Number(r.rows[0]?.total || 0);
+  // completa o que faltar: telefone de @lid ainda sem mapeamento e prévia a partir da última mensagem
+  for (const c of r.rows) {
+    if (!c.is_group && !c.phone) c.phone = (await telefoneDe(c.jid).catch(() => null))?.slice(1) || null;
+    if (c.last_preview == null && c.last_raw) {
+      try {
+        const m = JSON.parse(c.last_raw, BufferJSON.reviver);
+        const info = infoMensagem(m);
+        if (info) { c.last_preview = previa(info.tipo, info.texto); c.last_type = info.tipo; c.last_from_me = !!m.key?.fromMe; }
+      } catch {}
+    }
+  }
+  res.json(resposta(r.rows.map((c) => ({
+    id: c.jid,
+    nome: c.display_name || tel(c.phone),
+    telefone: c.is_group ? null : tel(c.phone),
+    grupo: c.is_group,
+    naoLidas: c.unread,
+    ultimaMensagem: c.last_ts ? {
+      data: iso(c.last_ts), deMim: c.last_from_me, tipo: c.last_type, previa: c.last_preview,
+    } : null,
+  })), total, p));
+});
+
+// Contatos (pessoas com telefone), quem conversou por último primeiro
+app.get('/api/contacts', auth, async (req, res) => {
+  const p = pag(req, 10, 50);
+  const texto = (req.query.q || '').trim();
+  const dig = texto.replace(/\D/g, '');
+  const r = await q(
+    `with p as (
+       select coalesce(case when c.jid like '%@s.whatsapp.net' then c.jid end, c.pn, lm.pn) as pn_jid, c.name, c.notify, c.verified_name
+       from zap.contacts c left join zap.lid_map lm on lm.lid = c.jid
+     ), g as (
+       select pn_jid, max(name) as name, max(notify) as notify, max(verified_name) as vname
+       from p where pn_jid is not null group by pn_jid
+     ), ult as (
+       select coalesce(case when ch.jid like '%@s.whatsapp.net' then ch.jid end, l2.pn) as pn_jid, max(ch.last_ts) as ts
+       from zap.chats ch left join zap.lid_map l2 on l2.lid = ch.jid where not ch.is_group group by 1
+     )
+     select g.pn_jid, coalesce(g.name, g.notify, g.vname) as nome, split_part(g.pn_jid, '@', 1) as phone,
+            g.name is not null as salvo, ult.ts, count(*) over() as total
+     from g left join ult on ult.pn_jid = g.pn_jid
+     where ($1 = '' or coalesce(g.name, g.notify, g.vname) ilike '%' || $1 || '%' or ($2 <> '' and g.pn_jid like '%' || $2 || '%'))
+     order by ult.ts desc nulls last, nome nulls last limit $3 offset $4`,
+    [texto, dig, p.limit, p.offset]);
+  const total = Number(r.rows[0]?.total || 0);
+  res.json(resposta(r.rows.map((c) => ({
+    id: c.pn_jid, nome: c.nome || tel(c.phone), telefone: tel(c.phone), salvo: c.salvo, ultimaConversa: iso(c.ts),
+  })), total, p));
+});
+
+// A mesma pessoa pode ter a conversa salva pelo telefone e/ou pelo LID
+async function jidsDaConversa(jid) {
+  if (isJidGroup(jid)) return [jid];
+  const r = await q('select lid, pn from zap.lid_map where lid = $1 or pn = $1', [jid]);
+  return [...new Set([jid, ...r.rows.flatMap((x) => [x.lid, x.pn])])];
 }
 
-// Conversas recentes (inclui grupos). ?q= filtra por nome
-app.get('/api/chats', auth, needReady, async (req, res) => {
-  const q = (req.query.q || '').toLowerCase();
-  const chats = (await wa.getChats())
-    .filter((c) => !q || (c.name || '').toLowerCase().includes(q))
-    .map((c) => ({ id: c.id._serialized, nome: c.name, grupo: c.isGroup, naoLidas: c.unreadCount }));
-  res.json(paginar(chats, req));
-});
+const ROTULO = {
+  chat: 'texto', image: 'imagem', video: 'vídeo', audio: 'áudio', ptt: 'áudio de voz', document: 'documento',
+  sticker: 'figurinha', location: 'localização', vcard: 'contato', multi_vcard: 'contatos', poll_creation: 'enquete',
+  revoked: 'mensagem apagada', gp2: 'aviso do grupo', call_log: 'chamada', event: 'evento',
+};
+const COM_MIDIA = new Set(['image', 'video', 'audio', 'ptt', 'document', 'sticker']);
 
-// Busca contatos por nome ou número
-app.get('/api/contacts', auth, needReady, async (req, res) => {
-  const q = (req.query.q || '').toLowerCase();
-  const contacts = (await wa.getContacts())
-    .filter((c) => c.isUser && c.id.server === 'c.us')
-    .filter((c) => !q || [c.name, c.pushname, c.number].some((v) => (v || '').toLowerCase().includes(q)))
-    .map((c) => ({ id: c.id._serialized, nome: c.name || c.pushname || c.number, numero: c.number, salvo: c.isMyContact }));
-  res.json(paginar(contacts, req));
-});
+function detalhes(item, raw) {
+  const m = JSON.parse(raw, BufferJSON.reviver);
+  const msg = m.message || {};
+  const inner = msg.ephemeralMessage?.message || msg.viewOnceMessage?.message || msg.viewOnceMessageV2?.message || msg.documentWithCaptionMessage?.message || msg;
+  const c = Object.values(inner).find((v) => v && typeof v === 'object') || {};
+  item.encaminhada = !!c.contextInfo?.isForwarded;
+  if (c.contextInfo?.quotedMessage) item.respondendo = true;
+  if (COM_MIDIA.has(item.tipo)) {
+    item.midia = {
+      disponivel: !!(c.directPath || c.url),
+      url: `/api/media?chat=${encodeURIComponent(item.chat)}&id=${encodeURIComponent(item.id)}`,
+      mimetype: c.mimetype || null,
+      nomeArquivo: c.fileName || null,
+      duracaoSeg: c.seconds || undefined,
+    };
+  }
+  if (item.tipo === 'location') {
+    item.localizacao = { lat: c.degreesLatitude, lng: c.degreesLongitude, nome: c.name || c.address || null };
+  }
+  if (item.tipo === 'vcard' || item.tipo === 'multi_vcard') {
+    const cards = item.tipo === 'vcard' ? [c] : c.contacts || [];
+    item.contatos = cards.map((x) => ({
+      nome: x.displayName || /FN:(.*)/.exec(x.vcard || '')?.[1]?.trim() || null,
+      telefones: [...(x.vcard || '').matchAll(/TEL[^:]*:(.*)/g)].map((t) => t[1].trim()),
+    }));
+  }
+  if (item.tipo === 'poll_creation') item.enquete = { pergunta: c.name, opcoes: (c.options || []).map((o) => o.optionName) };
+}
 
-// Lê mensagens de uma conversa, das mais novas para as mais antigas:
-// ?id=5511999999999@c.us&limit=20&offset=0  (offset=20 traz as 20 anteriores, etc.)
-const MAX_MSGS = 500;
-app.get('/api/messages', auth, needReady, async (req, res) => {
-  const limit = Math.min(Math.max(Number(req.query.limit) || 20, 1), 100);
-  const offset = Math.max(Number(req.query.offset) || 0, 0);
-  if (offset + limit > MAX_MSGS) return res.status(400).json({ erro: `limite de ${MAX_MSGS} mensagens por conversa` });
+// Mensagens de uma conversa, das mais novas para as mais antigas:
+// ?id=<id da conversa>&limit=20&offset=0  (offset=20 traz as 20 anteriores)
+app.get('/api/messages', auth, async (req, res) => {
+  const p = pag(req, 20, 100);
   if (!req.query.id) return res.status(400).json({ erro: 'informe ?id= da conversa' });
-  const chat = await wa.getChatById(req.query.id).catch(() => null);
-  if (!chat) return res.status(404).json({ erro: 'conversa não encontrada: ' + req.query.id });
-  // fetchMessages só traz "as últimas N", então pedimos offset+limit (+1 para saber se tem mais)
-  const msgs = await chat.fetchMessages({ limit: offset + limit + 1 });
-  const fim = msgs.length - offset;
-  const pagina = msgs.slice(Math.max(fim - limit, 0), Math.max(fim, 0));
-  const temMais = msgs.length > offset + limit && offset + limit < MAX_MSGS;
+  const jid = jidNormalizedUser(req.query.id);
+  const jids = await jidsDaConversa(jid);
+  const conversas = await q('select jid from zap.chats where jid = any($1) order by last_ts desc nulls last', [jids]);
+  if (!conversas.rows.length) return res.status(404).json({ erro: 'conversa não encontrada: ' + req.query.id });
+  // abriu a conversa: a partir de agora as mensagens dela ficam guardadas (cache)
+  await ativarCache(conversas.rows.map((x) => x.jid));
+
+  const consultar = () => q(`select m.chat_jid, m.id, m.from_me, m.sender_jid, m.push_name, m.ts, m.type, m.body, m.raw,
+            coalesce(ct.name, ct.notify, ct.verified_name) as nome_contato,
+            coalesce(case when m.sender_jid like '%@s.whatsapp.net' then m.sender_jid end, lm.pn) as sender_pn
+     from zap.messages m
+     left join zap.lid_map lm on lm.lid = m.sender_jid
+     left join lateral (
+       select c.name, c.notify, c.verified_name from zap.contacts c
+       where c.jid = m.sender_jid or c.jid = lm.pn or c.lid = m.sender_jid
+       order by (c.name is not null) desc limit 1
+     ) ct on true
+     where m.chat_jid = any($1)
+     order by m.ts desc limit $2 offset $3`, [jids, p.limit + 1, p.offset]);
+  let r = await consultar();
+  let aviso = null, faltaResposta = false;
+  if (r.rows.length <= p.limit) {
+    // o cache acabou: pede as mais antigas ao celular e espera alguns segundos
+    const st = await buscarNoCelular(conversas.rows[0].jid).catch(() => 'erro');
+    if (st === 'recebido') r = await consultar();
+    else if (st === 'sem_resposta') { aviso = 'o celular não respondeu a tempo; clique em carregar mais para tentar de novo'; faltaResposta = true; }
+    else if (st === 'desconectado') aviso = 'WhatsApp desconectado agora; mostrando só o que já estava salvo';
+  }
+  const temMais = r.rows.length > p.limit || faltaResposta;
+  const linhas = r.rows.slice(0, p.limit).reverse(); // ordem cronológica
+
+  const itens = await Promise.all(linhas.map(async (m) => {
+    const item = {
+      id: m.id,
+      chat: m.chat_jid,
+      deMim: m.from_me,
+      autor: m.from_me
+        ? { nome: 'Eu', telefone: null }
+        : { id: m.sender_jid, nome: m.nome_contato || m.push_name || null, telefone: m.sender_pn ? tel(m.sender_pn.split('@')[0]) : await telefoneDe(m.sender_jid) },
+      tipo: m.type,
+      tipoRotulo: ROTULO[m.type] || m.type,
+      suportado: m.type in ROTULO,
+      texto: m.body || '',
+      data: iso(m.ts),
+      encaminhada: false,
+    };
+    if (m.type !== 'chat' || m.raw.includes('isForwarded') || m.raw.includes('quotedMessage')) {
+      try { detalhes(item, m.raw); } catch {}
+    }
+    return item;
+  }));
   res.json({
-    itens: pagina.map((m) => ({
-      deMim: m.fromMe,
-      autor: m.author || m.from,
-      texto: m.body || (m.hasMedia ? `[${m.type}]` : ''),
-      data: new Date(m.timestamp * 1000).toISOString(),
-    })), // ordem cronológica (mais antiga primeiro)
+    itens,
     temMais,
-    proximoOffset: temMais ? offset + limit : null,
+    proximoOffset: temMais ? p.offset + linhas.length : null,
+    ...(aviso && { aviso }),
   });
 });
 
-// Envia mensagem: { "id": "...@c.us" } ou { "numero": "5511999999999" }, mais { "texto": "..." }
-app.post('/api/send', auth, needReady, async (req, res) => {
+// Baixa a mídia de uma mensagem (imagem, áudio, vídeo, documento, figurinha)
+app.get('/api/media', auth, precisaConexao, async (req, res) => {
+  const r = await q('select raw from zap.messages where chat_jid = $1 and id = $2', [req.query.chat, req.query.id]);
+  if (!r.rows[0]) return res.status(404).json({ erro: 'mensagem não encontrada' });
   try {
-    let { id, numero, texto } = req.body;
-    if (!texto) return res.status(400).json({ erro: 'texto vazio' });
-    if (!id && numero) {
-      const found = await wa.getNumberId(String(numero).replace(/\D/g, '')); // resolve o 9º dígito etc.
-      if (!found) return res.status(404).json({ erro: 'número não tem WhatsApp' });
-      id = found._serialized;
-    }
-    const msg = await wa.sendMessage(id, texto);
-    const via = req.get('x-api-key') ? 'api' : 'web';
-    fs.appendFileSync(LOG_FILE, `${new Date().toISOString()}\t${via}\t${id}\t${JSON.stringify(texto)}\n`);
-    res.json({ ok: true, id: msg.id._serialized });
+    const { buffer, mimetype, filename } = await baixarMidia(r.rows[0].raw);
+    res.setHeader('Content-Type', mimetype);
+    if (filename) res.setHeader('Content-Disposition', "inline; filename*=UTF-8''" + encodeURIComponent(filename));
+    res.setHeader('Cache-Control', 'private, max-age=3600');
+    res.send(buffer);
   } catch (e) {
-    res.status(400).json({ erro: e.message });
+    res.status(410).json({ erro: 'mídia indisponível (expirou no WhatsApp ou não está mais no celular): ' + e.message });
+  }
+});
+
+// Resolve um destinatário (para confirmar antes de enviar): ?id=...  ou  ?numero=5511...
+async function resolverDestino({ id, numero }) {
+  if (!id && numero) {
+    const dig = String(numero).replace(/\D/g, '');
+    if (dig.length < 8) throw Object.assign(new Error('número inválido'), { status: 400 });
+    const [r] = await wa.sock.onWhatsApp(dig); // resolve o 9º dígito etc.
+    if (!r?.exists) throw Object.assign(new Error('número não tem WhatsApp'), { status: 404 });
+    id = r.jid;
+  }
+  if (!id) throw Object.assign(new Error('informe id ou numero'), { status: 400 });
+  id = jidNormalizedUser(id);
+  const jids = await jidsDaConversa(id);
+  const r = await q(
+    `select display_name from zap.chat_view where jid = any($1) and display_name is not null
+     union all
+     select coalesce(c.name, c.notify, c.verified_name) from zap.contacts c
+     where (c.jid = any($1) or c.pn = any($1)) and coalesce(c.name, c.notify, c.verified_name) is not null
+     limit 1`, [jids]);
+  return { id, nome: r.rows[0]?.display_name || null, telefone: isJidGroup(id) ? null : await telefoneDe(id), grupo: !!isJidGroup(id) };
+}
+app.get('/api/recipient', auth, precisaConexao, async (req, res) => {
+  try {
+    res.json(await resolverDestino(req.query));
+  } catch (e) {
+    res.status(e.status || 400).json({ erro: e.message });
+  }
+});
+
+// Envia mensagem: { "id": "..." } ou { "numero": "5511999999999" }, mais { "texto": "..." }
+app.post('/api/send', auth, precisaConexao, async (req, res) => {
+  if (SOMENTE_LEITURA) return res.status(403).json({ erro: 'modo só leitura: envio desativado (READ_ONLY)' });
+  try {
+    const { texto } = req.body;
+    if (!texto?.trim()) return res.status(400).json({ erro: 'texto vazio' });
+    const destino = await resolverDestino(req.body);
+    const msg = await wa.sock.sendMessage(destino.id, { text: texto });
+    const via = req.get('x-api-key') ? 'api' : 'web';
+    await q('insert into zap.send_log (via, chat_jid, phone, text, message_id) values ($1, $2, $3, $4, $5)',
+      [via, destino.id, destino.telefone, texto, msg?.key?.id || null]);
+    res.json({ ok: true, id: msg?.key?.id, destino });
+  } catch (e) {
+    res.status(e.status || 400).json({ erro: e.message });
   }
 });
 
@@ -210,4 +337,4 @@ app.use((err, req, res, next) => {
   res.status(500).json({ erro: err?.message || 'erro interno' });
 });
 
-app.listen(PORT, () => console.log(`Abra http://localhost:${PORT}`));
+app.listen(PORT, () => console.log(`Abra http://localhost:${PORT}` + (SOMENTE_LEITURA ? ' (modo só leitura)' : '') + (TOTP_SECRET ? ' (2FA ativo)' : '')));
