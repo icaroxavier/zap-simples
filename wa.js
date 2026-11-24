@@ -4,6 +4,7 @@ import makeWASocket, {
   getContentType, isJidBroadcast, isJidGroup, isJidNewsletter, isJidStatusBroadcast, isLidUser,
   jidNormalizedUser, makeCacheableSignalKeyStore, normalizeMessageContent, toNumber,
 } from 'baileys';
+import { hostname } from 'node:os';
 import pino from 'pino';
 import QRCode from 'qrcode';
 import { dedupe, pool, q, upsertMany } from './db.js';
@@ -331,8 +332,44 @@ export async function encerrar() {
   wa.state = 'encerrado';
 }
 
-export async function conectar() {
+// ---------- Dona da sessão: só uma instância conecta por vez ----------
+// No deploy, a versão nova sobe antes da antiga desligar. As duas usando a mesma sessão se derrubam
+// ("connectionReplaced"). Regra: quem subiu por último é a dona (registrada no banco, com batida a cada 20 s).
+// Quem perde a sessão e não é a dona fica em espera, e só assume se a dona parar de bater.
+const EU = `${process.env.RENDER_INSTANCE_ID || hostname()}-${process.pid}-${Date.now()}`;
+const DONA = 'instancia-ativa';
+const BATIDA_MS = 20_000, VENCE_MS = 75_000;
+let souDona = false;
+let emEspera = false;
+
+async function lerDona() {
+  const r = await q('select value from zap.auth where id = $1', [DONA]);
+  try { return r.rows[0] ? JSON.parse(r.rows[0].value) : null; } catch { return null; }
+}
+async function marcarDona() {
+  await q('insert into zap.auth (id, value) values ($1, $2) on conflict (id) do update set value = excluded.value',
+    [DONA, JSON.stringify({ eu: EU, batida: Date.now() })]);
+  souDona = true;
+}
+setInterval(async () => {
   if (encerrando) return;
+  try {
+    const d = await lerDona();
+    if (souDona) {
+      if (d && d.eu !== EU) { souDona = false; return; } // outra instância assumiu; o close cuida do resto
+      await marcarDona();
+    } else if (emEspera && (!d || Date.now() - d.batida > VENCE_MS)) {
+      console.log('a outra instância parou de responder; assumindo a sessão');
+      emEspera = false;
+      await marcarDona();
+      conectar().catch((e) => console.error('falha ao assumir:', e.message));
+    }
+  } catch (e) { console.error('batida da sessão falhou:', e.message); }
+}, BATIDA_MS).unref();
+
+export async function conectar() {
+  if (encerrando || emEspera) return;
+  if (!souDona) await marcarDona(); // subiu agora (ou assumiu): passa a ser a dona
   const { state, saveCreds } = await usePgAuthState();
   const { version } = await fetchLatestBaileysVersion().catch(() => ({ version: undefined }));
 
@@ -375,8 +412,17 @@ export async function conectar() {
         wa.state = 'desconectado: aparelho removido no celular';
         await limparSessao();
       } else if (code === DisconnectReason.connectionReplaced) {
-        // outra instância (ex.: a nova versão durante um deploy) abriu a mesma sessão.
-        // Reconectar logo faria as duas se derrubarem sem parar; espera bem mais a cada vez.
+        // outra instância abriu a mesma sessão. Se ela é a dona registrada (ex.: a versão nova de um deploy),
+        // esta fica em espera e não reconecta.
+        const d = await lerDona().catch(() => null);
+        if (d && d.eu !== EU && Date.now() - d.batida < VENCE_MS) {
+          souDona = false;
+          emEspera = true;
+          wa.state = 'em espera (outra instância assumiu a sessão)';
+          console.warn('outra instância assumiu a sessão; esta fica em espera');
+          return;
+        }
+        // não é outra instância nossa (ex.: rodando no PC): reconecta, mas espera bem mais a cada vez
         substituicoes++;
         espera = Math.min(10 * 60_000, 30_000 * 2 ** Math.min(substituicoes - 1, 5));
         console.warn(`sessão aberta em outro lugar; tento de novo em ${Math.round(espera / 1000)} s`);
