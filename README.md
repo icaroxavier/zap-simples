@@ -40,6 +40,7 @@ Mande o header `x-api-key: <API_KEY>` em todas as chamadas.
 | Buscar contatos (quem conversou por último primeiro) | `GET /api/contacts?q=joao&limit=10&offset=0` |
 | Ler mensagens | `GET /api/messages?id=<id da conversa ou contato>&limit=20&offset=0` |
 | Baixar mídia | `GET /api/media?chat=...&id=...` (a URL já vem pronta em `midia.url`) |
+| Dados do contato ou grupo | `GET /api/contact?id=...` ou `?numero=5511...` (opcional: `&produtos=10&cursor=...`) |
 | Conferir destinatário | `GET /api/recipient?id=...` ou `?numero=5511...` → nome e telefone real |
 | Enviar | `POST /api/send` com `{"id":"...","texto":"oi"}` ou `{"numero":"5511999999999","texto":"oi"}` |
 
@@ -51,6 +52,16 @@ Mande o header `x-api-key: <API_KEY>` em todas as chamadas.
   - `historico`, que trata só de mensagens **mais antigas** que as salvas: `parcial` (há mais; use `proximoOffset`), `completo` (o celular confirmou o início da conversa) ou `nao_confirmado` (não deu para perguntar ao celular agora; pedir `proximoOffset` tenta de novo).
   - `aviso` (opcional): texto explicando um problema, por exemplo quando o celular não respondeu ou o WhatsApp está desconectado.
 - Ler a mesma conversa de novo com `offset=0` em menos de 10 min não espera o celular outra vez. Só a próxima página força nova tentativa.
+- `GET /api/contact` consulta o WhatsApp na hora e não guarda nada no banco. Campos:
+  - `nome`, `telefone`, `lid`.
+  - `nomes`: `salvoNaAgenda`, `perfil` (o nome que a pessoa usa no WhatsApp) e `empresaVerificada`.
+  - `foto`: link direto do WhatsApp. Ele expira; peça de novo se der erro.
+  - `recado`: `{texto, desde}`.
+  - `empresa`, só em contas comerciais: `descricao`, `categoria`, `email`, `sites`, `endereco`, `horario`.
+  - `produtos`: o catálogo, com `itens` (nome, preço, moeda, descrição, link, imagem) e `proximoCursor`. Use `produtos=0` para pular o catálogo.
+  - `conversa`.
+  - Grupos trazem `grupoInfo`: nome, descrição, criação, participantes e admins.
+  - `avisos`: diz o que não deu para ver. Por exemplo, a foto ou o recado podem estar privados pelas configurações de privacidade do contato.
 - Responder a um menu: `POST /api/interact` com `{"chat":"...","id":"<id da mensagem do menu>","escolha":{"tipo":"resposta","id":"..."}}`. `tipo` pode ser `resposta` (botão), `lista` (linha da lista) ou `formulario` (com `campos`).
 
 ## Segurança

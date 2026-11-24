@@ -399,6 +399,128 @@ app.get('/api/recipient', auth, precisaConexao, async (req, res) => {
   }
 });
 
+// ---------- Dados do contato (ou grupo): foto, nomes, número, recado, perfil comercial, produtos ----------
+// Nada disso é guardado no banco: é consultado no WhatsApp na hora.
+const comLimite = (p, ms = 8000) => Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(new Error('sem resposta do WhatsApp')), ms))]);
+const motivo = (e) => {
+  const c = e?.output?.statusCode || e?.data;
+  if (c === 401 || c === 403) return 'privado (as configurações de privacidade do contato não permitem ver)';
+  if (c === 404) return 'não tem';
+  return e?.message || 'erro';
+};
+const isoSeg = (s) => (s ? new Date(Number(s) * 1000).toISOString() : null);
+const DIAS = { sun: 'dom', mon: 'seg', tue: 'ter', wed: 'qua', thu: 'qui', fri: 'sex', sat: 'sáb' };
+const hhmm = (v) => { const min = Number(v); return v == null || v === "" || !Number.isFinite(min) ? null : `${String(Math.floor(min / 60)).padStart(2, '0')}:${String(min % 60).padStart(2, "0")}`; };
+
+async function produtosDe(jid, limite, cursor) {
+  const r = await comLimite(wa.sock.getCatalog({ jid, limit: limite, cursor }));
+  return {
+    itens: (r.products || []).filter((p) => !p.isHidden).map((p) => ({
+      id: p.id,
+      nome: p.name || null,
+      descricao: p.description || null,
+      // o WhatsApp guarda o preço multiplicado por 1000
+      preco: Number.isFinite(p.price) ? p.price / 1000 : null,
+      moeda: p.currency || null,
+      link: p.url || null,
+      codigo: p.retailerId || null,
+      imagem: p.imageUrls?.original || p.imageUrls?.requested || null,
+    })),
+    proximoCursor: r.nextPageCursor || null,
+  };
+}
+
+app.get('/api/contact', auth, precisaConexao, async (req, res) => {
+  let base;
+  try { base = await resolverDestino(req.query); } catch (e) { return res.status(e.status || 400).json({ erro: e.message }); }
+  const { id } = base;
+  const jids = await jidsDaConversa(id);
+  const avisos = {};
+  const tentar = async (campo, fn) => { try { return await comLimite(fn()); } catch (e) { avisos[campo] = motivo(e); return null; } };
+
+  const out = { id, grupo: base.grupo, nome: base.nome, telefone: base.telefone };
+
+  const [foto, conversa] = await Promise.all([
+    tentar('foto', () => wa.sock.profilePictureUrl(id, 'image')),
+    q(`select jid, last_ts, unread from zap.chat_view where jid = any($1) order by last_ts desc nulls last limit 1`, [jids]).then((r) => r.rows[0]),
+  ]);
+  // link direto do WhatsApp (expira depois de um tempo; peça de novo se der 403)
+  out.foto = foto || null;
+  out.conversa = conversa ? { id: conversa.jid, ultimaMensagem: iso(conversa.last_ts), naoLidas: conversa.unread || 0 } : null;
+
+  if (base.grupo) {
+    const g = await tentar('grupo', () => wa.sock.groupMetadata(id));
+    if (g) {
+      const parts = await Promise.all((g.participants || []).map(async (p) => {
+        const pjid = p.phoneNumber || p.id;
+        return { id: p.id, telefone: await telefoneDe(pjid).catch(() => null), admin: p.admin || null };
+      }));
+      out.grupoInfo = {
+        nome: g.subject || null,
+        descricao: g.desc || null,
+        criadoEm: isoSeg(g.creation),
+        criador: g.owner || null,
+        totalParticipantes: g.size || parts.length,
+        soAdminsMandam: !!g.announce,
+        soAdminsEditam: !!g.restrict,
+        participantes: parts,
+      };
+      out.nome = out.nome || g.subject || null;
+    }
+    return res.json({ ...out, ...(Object.keys(avisos).length && { avisos }) });
+  }
+
+  // Pessoa ou empresa
+  const c = await q(
+    `select name, notify, verified_name, lid, pn from zap.contacts
+     where jid = any($1) or pn = any($1) or lid = any($1) order by (name is not null) desc limit 1`, [jids]);
+  const ct = c.rows[0] || {};
+  const lid = jids.find((j) => j.endsWith('@lid')) || ct.lid || null;
+  out.lid = lid;
+  out.nomes = {
+    salvoNaAgenda: ct.name || null, // como está salvo no seu celular
+    perfil: ct.notify || null, // o nome que a pessoa colocou no WhatsApp
+    empresaVerificada: ct.verified_name || null,
+  };
+
+  const [recado, empresa] = await Promise.all([
+    tentar('recado', () => wa.sock.fetchStatus(id)),
+    tentar('empresa', () => wa.sock.getBusinessProfile(id)),
+  ]);
+  const st = recado?.[0]?.status;
+  out.recado = st && (st.status || st.setAt) ? { texto: st.status || null, desde: st.setAt ? new Date(st.setAt).toISOString() : null } : null;
+  if (!out.recado && !avisos.recado) avisos.recado = 'não tem ou é privado';
+
+  out.empresa = null;
+  if (empresa && (empresa.description || empresa.category || empresa.email || empresa.website?.length || empresa.address)) {
+    const h = empresa.business_hours;
+    out.empresa = {
+      descricao: empresa.description || null,
+      categoria: empresa.category || null,
+      email: empresa.email || null,
+      sites: empresa.website || [],
+      endereco: empresa.address || null,
+      horario: h?.timezone || h?.business_config?.length ? {
+        fusoHorario: h.timezone || null,
+        dias: (h.business_config || []).map((d) => ({
+          dia: DIAS[d.day_of_week] || d.day_of_week,
+          modo: d.mode === 'open_24h' ? 'aberto 24h' : d.mode === 'appointment_only' ? 'só com agendamento' : d.mode === 'specific_hours' ? 'horário' : d.mode,
+          abre: hhmm(d.open_time), fecha: hhmm(d.close_time),
+        })),
+      } : null,
+    };
+  }
+
+  // Produtos (catálogo): só para empresas. ?produtos=0 desliga, ?produtos=N (até 50), ?cursor= para a próxima página
+  const lim = Math.min(50, Math.max(0, Number(req.query.produtos ?? 10) || 0));
+  out.produtos = null;
+  if (out.empresa && lim > 0) {
+    try { out.produtos = await produtosDe(id, lim, req.query.cursor); } catch (e) { avisos.produtos = motivo(e); }
+  }
+
+  res.json({ ...out, ...(Object.keys(avisos).length && { avisos }) });
+});
+
 // Envia mensagem: { "id": "..." } ou { "numero": "5511999999999" }, mais { "texto": "..." }
 // Responde a um menu: { chat, id (da mensagem), escolha: { tipo: 'resposta'|'lista', id } | { tipo: 'formulario', campos } }
 app.post('/api/interact', auth, precisaConexao, async (req, res) => {

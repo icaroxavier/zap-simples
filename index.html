@@ -11,6 +11,12 @@
   button:disabled { cursor: not-allowed; opacity: .6; }
   input, textarea { padding: 6px; box-sizing: border-box; }
   .item { border: 1px solid #ccc; border-radius: 6px; padding: 8px; margin: 6px 0; }
+  .perfil { display: flex; gap: 10px; align-items: flex-start; margin: 6px 0; }
+  .perfil .foto { width: 96px; height: 96px; border-radius: 50%; object-fit: cover; flex: none; }
+  .perfil .semfoto { background: #eee; color: #777; font-size: 12px; display: flex; align-items: center; justify-content: center; text-align: center; }
+  .produtos { display: grid; gap: 6px; margin: 4px 0; }
+  .produto { display: flex; gap: 8px; align-items: flex-start; border-top: 1px solid #eee; padding-top: 4px; }
+  .produto img { width: 56px; height: 56px; object-fit: cover; border-radius: 4px; flex: none; }
   .previa { color: #444; margin: 2px 0 4px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .msg { padding: 4px 8px; margin: 3px 0; border-radius: 6px; background: #eee; white-space: pre-wrap; overflow-wrap: anywhere; }
   .msg.mim { background: #d9fdd3; margin-left: 40px; }
@@ -220,8 +226,96 @@ function cartao(c) {
   mais.onclick = () => lerMsgs(c.id, mais, msgs, msgsStatus, mais, estado);
   const mandar = el('button', { textContent: 'Mandar msg', className: 'enviar', disabled: somenteLeitura,
     onclick: () => abrirEnvio({ id: c.id }, `${c.nome || ''} ${c.telefone ? '(' + c.telefone + ')' : ''}`.trim()) });
-  div.append(ler, mandar, msgsStatus, mais, msgs);
+  const perfilBox = el('div');
+  const perfilStatus = el('div', { className: 'hidden' });
+  const verPerfil = el('button', { textContent: 'Ver contato' });
+  verPerfil.onclick = () => {
+    if (perfilBox.childElementCount) { perfilBox.innerHTML = ''; verPerfil.textContent = 'Ver contato'; return; }
+    verContato(c.id, verPerfil, perfilBox, perfilStatus);
+  };
+  div.append(ler, mandar, verPerfil, perfilStatus, perfilBox, msgsStatus, mais, msgs);
   return div;
+}
+
+// Dados do contato/grupo: foto, nomes, número, recado, empresa, produtos
+async function verContato(id, btn, box, boxStatus, cursor) {
+  try {
+    const r = await comLoading(btn, boxStatus, 'Buscando dados no WhatsApp…', () =>
+      api(`/api/contact?id=${encodeURIComponent(id)}&produtos=10${cursor ? '&cursor=' + encodeURIComponent(cursor) : ''}`));
+    status(boxStatus, 'info', '');
+    if (cursor) {
+      box.querySelector('.produtos')?.append(...listaProdutos(r.produtos));
+      maisProdutos(box, id, boxStatus, r.produtos);
+      return;
+    }
+    box.innerHTML = '';
+    const p = el('div', { className: 'perfil' });
+    if (r.foto) p.append(el('img', { src: r.foto, alt: 'foto de perfil', className: 'foto', referrerPolicy: 'no-referrer' }));
+    else p.append(el('div', { className: 'foto semfoto', textContent: r.avisos?.foto?.startsWith('privado') ? 'foto privada' : 'sem foto' }));
+    const info = el('div');
+    const linha = (rotulo, valor, html) => {
+      if (valor == null || valor === '' || (Array.isArray(valor) && !valor.length)) return;
+      const d = el('div'); d.innerHTML = `<b>${esc(rotulo)}:</b> ` + (html ?? esc(valor)); info.append(d);
+    };
+    linha('Nome', r.nome);
+    if (r.nomes) {
+      linha('Salvo na agenda como', r.nomes.salvoNaAgenda);
+      linha('Nome no perfil', r.nomes.perfil);
+      linha('Empresa verificada', r.nomes.empresaVerificada);
+    }
+    linha('Número', r.telefone);
+    if (r.recado) linha('Recado', 'x', esc(r.recado.texto || '') + (r.recado.desde ? ` <small>(desde ${esc(new Date(r.recado.desde).toLocaleDateString('pt-BR'))})</small>` : ''));
+    if (r.conversa?.ultimaMensagem) linha('Última conversa', quando(r.conversa.ultimaMensagem));
+    const e = r.empresa;
+    if (e) {
+      info.append(el('span', { className: 'tag', textContent: 'conta comercial' }));
+      linha('Descrição', e.descricao);
+      linha('Categoria', e.categoria);
+      if (e.email) linha('E-mail', 'x', `<a href="mailto:${esc(e.email)}">${esc(e.email)}</a>`);
+      linha('Site', e.sites, e.sites.filter((u) => /^https?:/i.test(u)).map((u) => `<a href="${esc(u)}" target="_blank" rel="noopener">${esc(u)}</a>`).join(', ') || esc(e.sites.join(', ')));
+      linha('Endereço', e.endereco);
+      if (e.horario?.dias?.length) linha('Horário', 'x', e.horario.dias.map((d) =>
+        esc(d.dia + ' ' + (d.modo === 'horário' ? `${d.abre}–${d.fecha}` : d.modo))).join(' · '));
+    }
+    const g = r.grupoInfo;
+    if (g) {
+      linha('Descrição', g.descricao);
+      linha('Criado em', g.criadoEm && new Date(g.criadoEm).toLocaleDateString('pt-BR'));
+      linha('Participantes', String(g.totalParticipantes));
+      linha('Admins', g.participantes.filter((x) => x.admin).map((x) => x.telefone || x.id).join(', '));
+    }
+    p.append(info);
+    box.append(p);
+    if (r.produtos) {
+      box.append(el('b', { textContent: r.produtos.itens.length ? 'Produtos' : 'Catálogo vazio' }));
+      box.append(el('div', { className: 'produtos' }, ...listaProdutos(r.produtos)));
+      maisProdutos(box, id, boxStatus, r.produtos);
+    }
+    const av = Object.entries(r.avisos || {}).filter(([k]) => k !== 'foto' && k !== 'recado');
+    if (av.length) box.append(el('div', { className: 'info', textContent: av.map(([k, v]) => `${k}: ${v}`).join(' · ') }));
+    btn.textContent = 'Fechar contato';
+  } catch {}
+}
+function listaProdutos(pr) {
+  return (pr?.itens || []).map((x) => {
+    const d = el('div', { className: 'produto' });
+    if (x.imagem) d.append(el('img', { src: x.imagem, alt: '', referrerPolicy: 'no-referrer' }));
+    let preco = '';
+    try { if (x.preco != null) preco = new Intl.NumberFormat('pt-BR', { style: 'currency', currency: x.moeda || 'BRL' }).format(x.preco); } catch { preco = `${x.preco} ${x.moeda || ''}`; }
+    const t = el('div');
+    t.innerHTML = `<b>${esc(x.nome || 'produto')}</b>${preco ? ' · ' + esc(preco) : ''}` +
+      (x.descricao ? `<div class="previa">${esc(x.descricao)}</div>` : '') +
+      (x.link && /^https?:/i.test(x.link) ? `<a href="${esc(x.link)}" target="_blank" rel="noopener">link</a>` : '');
+    d.append(t);
+    return d;
+  });
+}
+function maisProdutos(box, id, boxStatus, pr) {
+  box.querySelector('.mais-produtos')?.remove();
+  if (!pr?.proximoCursor) return;
+  const b = el('button', { textContent: 'Mais produtos', className: 'mais-produtos' });
+  b.onclick = () => verContato(id, b, box, boxStatus, pr.proximoCursor);
+  box.append(b);
 }
 
 async function lerMsgs(id, btn, box, boxStatus, mais, estado) {
