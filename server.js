@@ -405,7 +405,7 @@ const comLimite = (p, ms = 8000) => Promise.race([p, new Promise((_, rej) => set
 const motivo = (e) => {
   const c = e?.output?.statusCode || e?.data;
   if (c === 401 || c === 403) return 'privado (as configurações de privacidade do contato não permitem ver)';
-  if (c === 404) return 'não tem';
+  if (c === 404 || /item-not-found/.test(e?.message || '')) return 'não tem';
   return e?.message || 'erro';
 };
 const isoSeg = (s) => (s ? new Date(Number(s) * 1000).toISOString() : null);
@@ -413,7 +413,7 @@ const DIAS = { sun: 'dom', mon: 'seg', tue: 'ter', wed: 'qua', thu: 'qui', fri: 
 const hhmm = (v) => { const min = Number(v); return v == null || v === "" || !Number.isFinite(min) ? null : `${String(Math.floor(min / 60)).padStart(2, '0')}:${String(min % 60).padStart(2, "0")}`; };
 
 async function produtosDe(jid, limite, cursor) {
-  const r = await comLimite(wa.sock.getCatalog({ jid, limit: limite, cursor }));
+  const r = await comLimite(wa.sock.getCatalog({ jid, limit: limite, cursor }), 6000);
   return {
     itens: (r.products || []).filter((p) => !p.isHidden).map((p) => ({
       id: p.id,
@@ -483,6 +483,13 @@ app.get('/api/contact', auth, precisaConexao, async (req, res) => {
     empresaVerificada: ct.verified_name || null,
   };
 
+  // o catálogo só responde pelo número (@s.whatsapp.net), não pelo LID; pede junto para não somar esperas
+  const pnJid = ct.pn || jids.find((j) => j.endsWith('@s.whatsapp.net'))
+    || (base.telefone ? base.telefone.replace(/\D/g, '') + '@s.whatsapp.net' : null);
+  const lim = Math.min(50, Math.max(0, Number(req.query.produtos ?? 10) || 0));
+  const catalogo = lim > 0 && pnJid
+    ? produtosDe(pnJid, lim, req.query.cursor).then((v) => ({ v }), (e) => ({ e }))
+    : Promise.resolve(null);
   const [recado, empresa] = await Promise.all([
     tentar('recado', () => wa.sock.fetchStatus(id)),
     tentar('empresa', () => wa.sock.getBusinessProfile(id)),
@@ -505,17 +512,19 @@ app.get('/api/contact', auth, precisaConexao, async (req, res) => {
         dias: (h.business_config || []).map((d) => ({
           dia: DIAS[d.day_of_week] || d.day_of_week,
           modo: d.mode === 'open_24h' ? 'aberto 24h' : d.mode === 'appointment_only' ? 'só com agendamento' : d.mode === 'specific_hours' ? 'horário' : d.mode,
-          abre: hhmm(d.open_time), fecha: hhmm(d.close_time),
+          abre: d.mode === 'specific_hours' ? hhmm(d.open_time) : null,
+          fecha: d.mode === 'specific_hours' ? hhmm(d.close_time) : null,
         })),
       } : null,
     };
   }
 
   // Produtos (catálogo): só para empresas. ?produtos=0 desliga, ?produtos=N (até 50), ?cursor= para a próxima página
-  const lim = Math.min(50, Math.max(0, Number(req.query.produtos ?? 10) || 0));
   out.produtos = null;
-  if (out.empresa && lim > 0) {
-    try { out.produtos = await produtosDe(id, lim, req.query.cursor); } catch (e) { avisos.produtos = motivo(e); }
+  const cat = await catalogo;
+  if (out.empresa && cat) {
+    if (cat.v) out.produtos = cat.v;
+    else avisos.produtos = cat.e?.message === 'sem resposta do WhatsApp' ? 'sem catálogo (ou o WhatsApp não respondeu)' : motivo(cat.e);
   }
 
   res.json({ ...out, ...(Object.keys(avisos).length && { avisos }) });
