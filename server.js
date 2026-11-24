@@ -486,7 +486,8 @@ app.get('/api/contact', auth, precisaConexao, async (req, res) => {
   // o catálogo só responde pelo número (@s.whatsapp.net), não pelo LID; pede junto para não somar esperas
   const pnJid = ct.pn || jids.find((j) => j.endsWith('@s.whatsapp.net'))
     || (base.telefone ? base.telefone.replace(/\D/g, '') + '@s.whatsapp.net' : null);
-  const lim = Math.min(50, Math.max(0, Number(req.query.produtos ?? 10) || 0));
+  // catálogo é opcional (?produtos=N): nos testes o WhatsApp não respondeu a esse pedido, e esperar atrasa tudo
+  const lim = Math.min(50, Math.max(0, Number(req.query.produtos ?? 0) || 0));
   const catalogo = lim > 0 && pnJid
     ? produtosDe(pnJid, lim, req.query.cursor).then((v) => ({ v }), (e) => ({ e }))
     : Promise.resolve(null);
@@ -519,12 +520,14 @@ app.get('/api/contact', auth, precisaConexao, async (req, res) => {
     };
   }
 
-  // Produtos (catálogo): só para empresas. ?produtos=0 desliga, ?produtos=N (até 50), ?cursor= para a próxima página
+  // Produtos (catálogo), só para empresas: ?produtos=N (até 50), ?cursor= para a próxima página
   out.produtos = null;
   const cat = await catalogo;
   if (out.empresa && cat) {
     if (cat.v) out.produtos = cat.v;
-    else avisos.produtos = cat.e?.message === 'sem resposta do WhatsApp' ? 'sem catálogo (ou o WhatsApp não respondeu)' : motivo(cat.e);
+    else avisos.produtos = cat.e?.message === 'sem resposta do WhatsApp'
+      ? 'o WhatsApp não respondeu ao pedido de catálogo (a empresa pode não ter catálogo, ou a consulta não funciona nesta versão)'
+      : motivo(cat.e);
   }
 
   res.json({ ...out, ...(Object.keys(avisos).length && { avisos }) });

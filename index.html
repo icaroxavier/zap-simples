@@ -238,13 +238,23 @@ function cartao(c) {
 }
 
 // Dados do contato/grupo: foto, nomes, número, recado, empresa, produtos
+// cursor === undefined: dados do contato; cursor '' ou texto: página de produtos
 async function verContato(id, btn, box, boxStatus, cursor) {
+  const produtos = cursor !== undefined;
   try {
-    const r = await comLoading(btn, boxStatus, 'Buscando dados no WhatsApp…', () =>
-      api(`/api/contact?id=${encodeURIComponent(id)}&produtos=10${cursor ? '&cursor=' + encodeURIComponent(cursor) : ''}`));
+    const r = await comLoading(btn, boxStatus, produtos ? 'Buscando produtos…' : 'Buscando dados no WhatsApp…', () =>
+      api(`/api/contact?id=${encodeURIComponent(id)}` + (produtos ? `&produtos=10${cursor ? '&cursor=' + encodeURIComponent(cursor) : ''}` : '')));
     status(boxStatus, 'info', '');
-    if (cursor) {
-      box.querySelector('.produtos')?.append(...listaProdutos(r.produtos));
+    if (produtos) {
+      let lista = box.querySelector('.produtos');
+      if (!lista) {
+        box.querySelector('.ver-produtos')?.remove();
+        if (!r.produtos) { box.append(el('div', { className: 'info', textContent: 'Produtos: ' + (r.avisos?.produtos || 'não disponíveis') })); return; }
+        box.append(el('b', { textContent: r.produtos.itens.length ? 'Produtos' : 'Catálogo vazio' }));
+        lista = el('div', { className: 'produtos' });
+        box.append(lista);
+      }
+      lista.append(...listaProdutos(r.produtos));
       maisProdutos(box, id, boxStatus, r.produtos);
       return;
     }
@@ -286,10 +296,10 @@ async function verContato(id, btn, box, boxStatus, cursor) {
     }
     p.append(info);
     box.append(p);
-    if (r.produtos) {
-      box.append(el('b', { textContent: r.produtos.itens.length ? 'Produtos' : 'Catálogo vazio' }));
-      box.append(el('div', { className: 'produtos' }, ...listaProdutos(r.produtos)));
-      maisProdutos(box, id, boxStatus, r.produtos);
+    if (r.empresa) {
+      const b = el('button', { textContent: 'Ver produtos (experimental)', className: 'ver-produtos' });
+      b.onclick = () => verContato(id, b, box, boxStatus, '');
+      box.append(b);
     }
     const av = Object.entries(r.avisos || {}).filter(([k]) => k !== 'foto' && k !== 'recado');
     if (av.length) box.append(el('div', { className: 'info', textContent: av.map(([k, v]) => `${k}: ${v}`).join(' · ') }));
