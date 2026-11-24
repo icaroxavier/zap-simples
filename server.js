@@ -3,7 +3,7 @@ import crypto from 'node:crypto';
 import { BufferJSON, isJidGroup, jidNormalizedUser } from 'baileys';
 import { q } from './db.js';
 import { verificarTotp } from './totp.js';
-import { ativarCache, baixarMidia, buscarNoCelular, conectar, enviarConteudo, infoMensagem, previa, telefoneDe, wa } from './wa.js';
+import { ativarCache, baixarMidia, buscarNoCelular, conectar, encerrar, enviarConteudo, infoMensagem, previa, telefoneDe, wa } from './wa.js';
 import { lerInterativo, montarResposta, textoDaResposta, TIPOS_INTERATIVOS, TIPOS_RESPOSTA } from './interativo.js';
 
 const { APP_USER, APP_PASS, API_KEY, PORT = 3000 } = process.env;
@@ -445,3 +445,13 @@ app.use((err, req, res, next) => {
 });
 
 app.listen(PORT, () => console.log(`Abra http://localhost:${PORT}` + (SOMENTE_LEITURA ? ' (modo só leitura)' : '') + (TOTP_SECRET ? ' (2FA ativo)' : '')));
+
+// Deploy no Render: a instância antiga recebe SIGTERM. Fecha o WhatsApp sem reconectar,
+// senão ela e a nova ficam tomando a sessão uma da outra.
+for (const sinal of ['SIGTERM', 'SIGINT']) {
+  process.on(sinal, async () => {
+    console.log(`${sinal} recebido: encerrando a conexão do WhatsApp`);
+    await encerrar();
+    setTimeout(() => process.exit(0), 1500); // dá tempo de terminar gravações pendentes
+  });
+}

@@ -321,7 +321,18 @@ const enfileirar = (nome, fn) => {
 
 // ---------- Conexão ----------
 let tentativas = 0;
+let substituicoes = 0; // quantas vezes outra instância tomou a sessão em seguida
+let encerrando = false;
+
+// Desliga a conexão sem reconectar (o Render manda SIGTERM na instância antiga durante o deploy)
+export async function encerrar() {
+  encerrando = true;
+  try { wa.sock?.end(undefined); } catch {}
+  wa.state = 'encerrado';
+}
+
 export async function conectar() {
+  if (encerrando) return;
   const { state, saveCreds } = await usePgAuthState();
   const { version } = await fetchLatestBaileysVersion().catch(() => ({ version: undefined }));
 
@@ -348,21 +359,31 @@ export async function conectar() {
     }
     if (u.connection === 'open') {
       tentativas = 0;
+      // ficou de pé por 2 min sem ninguém tomar a sessão: zera a contagem de substituições
+      setTimeout(() => { if (wa.sock === sock && wa.state === 'conectado') substituicoes = 0; }, 120_000);
       wa.state = 'conectado';
       wa.qr = null;
       wa.me = jidNormalizedUser(sock.user?.id);
       console.log('WhatsApp conectado como', wa.me);
     }
     if (u.connection === 'close') {
+      if (encerrando) { wa.state = 'encerrado'; return; } // servidor desligando (deploy): não reconecta
       const code = u.lastDisconnect?.error?.output?.statusCode;
+      let espera = Math.min(30_000, 2_000 * 2 ** Math.min(tentativas++, 4));
       if (code === DisconnectReason.loggedOut) {
         console.warn('Aparelho desconectado no celular: apagando sessão e gerando novo QR');
         wa.state = 'desconectado: aparelho removido no celular';
         await limparSessao();
+      } else if (code === DisconnectReason.connectionReplaced) {
+        // outra instância (ex.: a nova versão durante um deploy) abriu a mesma sessão.
+        // Reconectar logo faria as duas se derrubarem sem parar; espera bem mais a cada vez.
+        substituicoes++;
+        espera = Math.min(10 * 60_000, 30_000 * 2 ** Math.min(substituicoes - 1, 5));
+        console.warn(`sessão aberta em outro lugar; tento de novo em ${Math.round(espera / 1000)} s`);
+        wa.state = 'reconectando';
       } else {
         wa.state = 'reconectando';
       }
-      const espera = Math.min(30_000, 2_000 * 2 ** Math.min(tentativas++, 4));
       setTimeout(() => conectar().catch((e) => console.error('falha ao reconectar:', e.message)), espera);
     }
   });
