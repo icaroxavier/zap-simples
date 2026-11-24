@@ -272,15 +272,39 @@ app.get('/api/messages', auth, async (req, res) => {
      where m.chat_jid = any($1)
      order by m.ts desc limit $2 offset $3`, [jids, p.limit + 1, p.offset]);
   let r = await consultar();
-  let aviso = null, faltaResposta = false;
-  if (r.rows.length <= p.limit) {
-    // o cache acabou: pede as mais antigas ao celular e espera alguns segundos
-    const st = await buscarNoCelular(conversas.rows[0].jid).catch(() => 'erro');
-    if (st === 'recebido') r = await consultar();
-    else if (st === 'sem_resposta') { aviso = 'o celular não respondeu a tempo; clique em carregar mais para tentar de novo'; faltaResposta = true; }
-    else if (st === 'desconectado') aviso = 'WhatsApp desconectado agora; mostrando só o que já estava salvo';
+  // `atualizado`: conectado ao WhatsApp, então as mensagens novas chegam em tempo real e as recentes estão em dia.
+  // `historico`: só sobre mensagens MAIS ANTIGAS que as que estão salvas:
+  //   'parcial'        há mais no banco (use proximoOffset)
+  //   'completo'       o celular confirmou que não há mais antigas (início da conversa)
+  //   'nao_confirmado' não deu para perguntar ao celular agora; pedir de novo com proximoOffset tenta outra vez
+  const atualizado = wa.state === 'conectado';
+  let historico = 'parcial', aviso = null, temMais = r.rows.length > p.limit;
+  if (!temMais) {
+    const chave = conversas.rows.map((x) => x.jid).sort().join('|');
+    const st = await historicoDoCelular(chave, jids, p.offset > 0);
+    if (st === 'recebido') {
+      const antes = r.rows.length;
+      r = await consultar();
+      // chegaram mais antigas: pode haver ainda mais (a próxima página pergunta de novo)
+      if (r.rows.length > antes) { historico = 'parcial'; temMais = true; }
+      else { historico = 'completo'; inicioConfirmado.add(chave); }
+    } else if (st === 'completo' || st === 'sem_ancora') {
+      historico = 'completo';
+    } else if (st === 'pulado') {
+      // já perguntou há pouco e deu certo; não espera de novo agora
+      historico = 'nao_confirmado';
+      temMais = true;
+    } else if (st === 'desconectado') {
+      historico = 'nao_confirmado';
+      aviso = 'WhatsApp desconectado agora: mostrando só o que já estava salvo (mensagens recentes podem estar faltando)';
+    } else {
+      // sem_resposta, erro ou tentativa recente que falhou (pulado_falhou)
+      historico = 'nao_confirmado';
+      temMais = true;
+      aviso = 'As mensagens recentes estão atualizadas, mas o celular não respondeu ao pedido de mensagens mais antigas. '
+        + 'Para tentar de novo, peça a próxima página (proximoOffset).';
+    }
   }
-  const temMais = r.rows.length > p.limit || faltaResposta;
   const linhas = r.rows.slice(0, p.limit).reverse(); // ordem cronológica
 
   const itens = await Promise.all(linhas.map(async (m) => {
@@ -310,9 +334,27 @@ app.get('/api/messages', auth, async (req, res) => {
     itens,
     temMais,
     proximoOffset: temMais ? p.offset + linhas.length : null,
+    atualizado,
+    historico,
     ...(aviso && { aviso }),
   });
 });
+
+// Busca de mensagens antigas no celular, com memória por conversa:
+// - início já confirmado: não pergunta de novo
+// - primeira página (offset=0) de uma conversa já consultada há pouco: não espera o celular de novo
+//   (quem lê a conversa repetidamente não fica esperando 10 s a cada vez); a próxima página força nova tentativa
+const inicioConfirmado = new Set();
+const ultimaBusca = new Map(); // chave -> { st, em }
+const INTERVALO_BUSCA = 10 * 60_000;
+async function historicoDoCelular(chave, jids, forcar) {
+  if (inicioConfirmado.has(chave)) return 'completo';
+  const ant = ultimaBusca.get(chave);
+  if (!forcar && ant && Date.now() - ant.em < INTERVALO_BUSCA) return ant.st === 'recebido' ? 'pulado' : 'pulado_falhou';
+  const st = await buscarNoCelular(jids).catch(() => 'erro');
+  if (st !== 'desconectado') ultimaBusca.set(chave, { st, em: Date.now() });
+  return st;
+}
 
 // Baixa a mídia de uma mensagem (imagem, áudio, vídeo, documento, figurinha)
 app.get('/api/media', auth, precisaConexao, async (req, res) => {

@@ -231,7 +231,9 @@ async function lerMsgs(id, btn, box, boxStatus, mais, estado) {
     const frag = document.createDocumentFragment();
     r.itens.forEach((m) => frag.append(renderMsg(m, estado.grupo, estado.nome)));
     box.prepend(frag); // as mais antigas entram em cima
-    status(boxStatus, 'info', r.aviso || (box.children.length ? '' : 'Sem mensagens nesta conversa'));
+    status(boxStatus, 'info', r.aviso
+      || (!box.children.length ? 'Sem mensagens nesta conversa'
+        : r.historico === 'completo' ? 'Início da conversa: não há mensagens mais antigas' : ''));
     estado.offset = r.proximoOffset ?? estado.offset;
     mais.classList.toggle('hidden', !r.temMais);
   } catch {}

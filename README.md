@@ -45,7 +45,13 @@ Mande o header `x-api-key: <API_KEY>` em todas as chamadas.
 
 - Listas paginadas: `{ itens, total, temMais, proximoOffset }`. Limites: 50 por página nas buscas, 100 nas mensagens.
 - Telefone real (`+55...`) em conversas, autores e destinatários, mesmo quando o WhatsApp usa `@lid`.
-- Mensagens trazem `autor`, `tipo`/`tipoRotulo`, `suportado` e, conforme o tipo, `midia`, `localizacao`, `contatos` ou `enquete`. Pode vir `aviso` (ex.: celular não respondeu a tempo).
+- Mensagens trazem `autor`, `tipo`/`tipoRotulo`, `suportado` e, conforme o tipo, `midia`, `localizacao`, `contatos` ou `enquete`; menus trazem `interativo`.
+- `GET /api/messages` também devolve:
+  - `atualizado`: `true` quando o WhatsApp está conectado. As mensagens novas chegam em tempo real, então as mais recentes mostradas estão em dia.
+  - `historico`, que trata só de mensagens **mais antigas** que as salvas: `parcial` (há mais; use `proximoOffset`), `completo` (o celular confirmou o início da conversa) ou `nao_confirmado` (não deu para perguntar ao celular agora; pedir `proximoOffset` tenta de novo).
+  - `aviso` (opcional): texto explicando um problema, por exemplo quando o celular não respondeu ou o WhatsApp está desconectado.
+- Ler a mesma conversa de novo com `offset=0` em menos de 10 min não espera o celular outra vez. Só a próxima página força nova tentativa.
+- Responder a um menu: `POST /api/interact` com `{"chat":"...","id":"<id da mensagem do menu>","escolha":{"tipo":"resposta","id":"..."}}`. `tipo` pode ser `resposta` (botão), `lista` (linha da lista) ou `formulario` (com `campos`).
 
 ## Segurança
 

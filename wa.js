@@ -245,20 +245,42 @@ export async function ativarCache(jids) {
   return r.rowCount;
 }
 
-// Pede ao celular mensagens mais antigas de uma conversa e espera elas chegarem (até `ms`)
-export async function buscarNoCelular(chatJid, ms = 10_000) {
+// Pede ao celular mensagens mais antigas de uma conversa e espera elas chegarem (até `ms`).
+// `jids`: todos os ids da conversa (telefone e LID). O celular pode responder por qualquer um deles,
+// então a espera fica registrada em todos, e a âncora é a mensagem mais antiga entre eles.
+export async function buscarNoCelular(jids, ms = 10_000) {
+  jids = [].concat(jids);
   if (!wa.sock || wa.state !== 'conectado') return 'desconectado';
-  const r = await q('select raw, ts from zap.messages where chat_jid = $1 order by ts asc limit 1', [chatJid]);
+  const r = await q('select raw, ts from zap.messages where chat_jid = any($1) order by ts asc limit 1', [jids]);
   if (!r.rows[0]) return 'sem_ancora';
   const ancora = JSON.parse(r.rows[0].raw, BufferJSON.reviver);
+  let timer, resolver;
   const chegou = new Promise((resolve) => {
-    const lista = esperandoHistorico.get(chatJid) || [];
-    lista.push(resolve);
-    esperandoHistorico.set(chatJid, lista);
-    setTimeout(() => resolve(false), ms);
+    resolver = resolve;
+    for (const j of jids) {
+      const lista = esperandoHistorico.get(j) || [];
+      lista.push(resolve);
+      esperandoHistorico.set(j, lista);
+    }
+    timer = setTimeout(() => resolve(false), ms);
   });
-  await wa.sock.fetchMessageHistory(50, ancora.key, Number(r.rows[0].ts));
-  return (await chegou) ? 'recebido' : 'sem_resposta';
+  const limpar = () => {
+    clearTimeout(timer);
+    for (const j of jids) {
+      const lista = (esperandoHistorico.get(j) || []).filter((fn) => fn !== resolver);
+      if (lista.length) esperandoHistorico.set(j, lista); else esperandoHistorico.delete(j);
+    }
+  };
+  try {
+    await wa.sock.fetchMessageHistory(50, ancora.key, Number(r.rows[0].ts));
+  } catch (e) {
+    limpar();
+    console.error('pedido de histórico falhou:', e.message);
+    return 'erro';
+  }
+  const ok = await chegou;
+  limpar();
+  return ok ? 'recebido' : 'sem_resposta';
 }
 
 // mensagens têm chave composta (conversa + id)
