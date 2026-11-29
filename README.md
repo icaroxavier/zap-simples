@@ -17,7 +17,23 @@ Painel mínimo para ler e mandar mensagens do seu WhatsApp pessoal, com uma API 
 | Índice de conversas: nome, data, prévia e última mensagem (`zap.chats`) | |
 
 - Conversas nunca abertas: as mensagens novas ficam só na memória (até 5.000), e a prévia no índice é atualizada a cada mensagem (inclusive apagadas e editadas).
-- Ao abrir uma conversa, o servidor passa a guardar as mensagens dela. Se faltar histórico, pede ao celular as mais antigas e espera até 10 s.
+- Ao abrir uma conversa, o servidor passa a guardar as mensagens dela.
+
+## Celular (sincronização e notificações)
+
+- Pedir histórico ao celular faz ele mostrar "sincronizando". Por isso o servidor só pede quando alguém busca uma página mais antiga (`offset > 0`). O limite é 1 pedido a cada 20 s no total e 1 a cada 2 min por conversa. Quando o celular confirma o início de uma conversa, isso fica salvo e ele não é consultado de novo.
+- O servidor fica sempre "indisponível" (como o WhatsApp Web parado), para o celular continuar recebendo notificações. Isso é reforçado ao conectar e depois de cada envio.
+- Ler a API e usar a tela não falam com o celular: tudo vem do banco.
+
+## Tela
+
+Tem o visual do WhatsApp (lista à esquerda, conversa à direita; no celular, uma tela por vez), mas com pouco texto, para uma IA ler gastando poucos tokens:
+- Horas no formato HH:MM, separadores de dia, e o autor só aparece em grupos quando muda.
+- Mídia aparece como `[imagem]`, `[áudio 12s]` etc. e só baixa ao clicar.
+- O status só aparece quando o WhatsApp **não** está conectado.
+- Para começar uma conversa nova, digite o número na pesquisa.
+- Todo envio ou resposta a menu mostra o destinatário real e pede confirmação.
+- A tela se atualiza sozinha a cada 5 s, sem consultar o celular.
 - Envios ficam registrados em `zap.send_log`.
 
 ## Rodar localmente
@@ -51,7 +67,7 @@ Mande o header `x-api-key: <API_KEY>` em todas as chamadas.
   - `atualizado`: `true` quando o WhatsApp está conectado. As mensagens novas chegam em tempo real, então as mais recentes mostradas estão em dia.
   - `historico`, que trata só de mensagens **mais antigas** que as salvas: `parcial` (há mais; use `proximoOffset`), `completo` (o celular confirmou o início da conversa) ou `nao_confirmado` (não deu para perguntar ao celular agora; pedir `proximoOffset` tenta de novo).
   - `aviso` (opcional): texto explicando um problema, por exemplo quando o celular não respondeu ou o WhatsApp está desconectado.
-- Ler a mesma conversa de novo com `offset=0` em menos de 10 min não espera o celular outra vez. Só a próxima página força nova tentativa.
+- A primeira página (`offset=0`) nunca consulta o celular. Se as mensagens salvas acabarem, vem `historico: "nao_confirmado"` com `proximoOffset`, e pedir essa página faz a consulta.
 - `GET /api/contact` consulta o WhatsApp na hora e não guarda nada no banco. Campos:
   - `nome`, `telefone`, `lid`.
   - `nomes`: `salvoNaAgenda`, `perfil` (o nome que a pessoa usa no WhatsApp) e `empresaVerificada`.

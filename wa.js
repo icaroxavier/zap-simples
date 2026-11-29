@@ -321,6 +321,18 @@ const enfileirar = (nome, fn) => {
 };
 
 // ---------- Conexão ----------
+let conectadoEm = 0;
+
+// Presença "indisponível": o WhatsApp só manda notificação para o celular quando nenhum aparelho
+// vinculado está "online". O Baileys já manda isso ao conectar; reforçamos depois de conectar e de enviar.
+let timerOffline;
+export function ficarOffline() {
+  clearTimeout(timerOffline);
+  timerOffline = setTimeout(() => {
+    if (wa.sock && wa.state === 'conectado') wa.sock.sendPresenceUpdate('unavailable').catch(() => {});
+  }, 1_000);
+}
+
 let tentativas = 0;
 let substituicoes = 0; // quantas vezes outra instância tomou a sessão em seguida
 let encerrando = false;
@@ -401,11 +413,16 @@ export async function conectar() {
       wa.state = 'conectado';
       wa.qr = null;
       wa.me = jidNormalizedUser(sock.user?.id);
+      conectadoEm = Date.now();
       console.log('WhatsApp conectado como', wa.me);
+      setTimeout(() => ficarOffline(), 3_000);
     }
     if (u.connection === 'close') {
       if (encerrando) { wa.state = 'encerrado'; return; } // servidor desligando (deploy): não reconecta
       const code = u.lastDisconnect?.error?.output?.statusCode;
+      const durou = conectadoEm ? Math.round((Date.now() - conectadoEm) / 60_000) : 0;
+      conectadoEm = 0;
+      console.warn(`conexão caiu (código ${code ?? '?'}: ${u.lastDisconnect?.error?.message || 'sem detalhe'}) depois de ${durou} min`);
       let espera = Math.min(30_000, 2_000 * 2 ** Math.min(tentativas++, 4));
       if (code === DisconnectReason.loggedOut) {
         console.warn('Aparelho desconectado no celular: apagando sessão e gerando novo QR');
@@ -471,6 +488,7 @@ export async function conectar() {
 export async function enviarConteudo(jid, content, quoted) {
   const msg = generateWAMessageFromContent(jid, content, { userJid: wa.me, quoted });
   await wa.sock.relayMessage(jid, msg.message, { messageId: msg.key.id });
+  ficarOffline();
   await enfileirar('envio', () => salvarMensagens([msg]));
   return msg;
 }

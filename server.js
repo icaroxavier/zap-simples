@@ -3,7 +3,7 @@ import crypto from 'node:crypto';
 import { BufferJSON, isJidGroup, jidNormalizedUser } from 'baileys';
 import { q } from './db.js';
 import { verificarTotp } from './totp.js';
-import { ativarCache, baixarMidia, buscarNoCelular, conectar, encerrar, enviarConteudo, infoMensagem, previa, telefoneDe, wa } from './wa.js';
+import { ativarCache, baixarMidia, buscarNoCelular, conectar, encerrar, enviarConteudo, ficarOffline, infoMensagem, previa, telefoneDe, wa } from './wa.js';
 import { lerInterativo, montarResposta, textoDaResposta, TIPOS_INTERATIVOS, TIPOS_RESPOSTA } from './interativo.js';
 
 const { APP_USER, APP_PASS, API_KEY, PORT = 3000 } = process.env;
@@ -281,19 +281,26 @@ app.get('/api/messages', auth, async (req, res) => {
   let historico = 'parcial', aviso = null, temMais = r.rows.length > p.limit;
   if (!temMais) {
     const chave = conversas.rows.map((x) => x.jid).sort().join('|');
-    const st = await historicoDoCelular(chave, jids, p.offset > 0);
-    if (st === 'recebido') {
+    // Pedir histórico ao celular faz ele mostrar "sincronizando". Só pergunta quando alguém pede
+    // explicitamente uma página mais antiga (offset > 0); a primeira página usa só o que está salvo.
+    const st = p.offset > 0 ? await historicoDoCelular(chave, jids)
+      : (await inicioJaConfirmado(chave)) ? 'completo' : 'nao_perguntado';
+    if (st === 'nao_perguntado') {
+      historico = 'nao_confirmado';
+      temMais = r.rows.length > 0;
+    } else if (st === 'recebido') {
       const antes = r.rows.length;
       r = await consultar();
       // chegaram mais antigas: pode haver ainda mais (a próxima página pergunta de novo)
       if (r.rows.length > antes) { historico = 'parcial'; temMais = true; }
-      else { historico = 'completo'; inicioConfirmado.add(chave); }
+      else { historico = 'completo'; confirmarInicio(chave); }
     } else if (st === 'completo' || st === 'sem_ancora') {
       historico = 'completo';
     } else if (st === 'pulado') {
-      // já perguntou há pouco e deu certo; não espera de novo agora
+      // já perguntou há pouco (a esta ou a outra conversa); não incomoda o celular de novo agora
       historico = 'nao_confirmado';
       temMais = true;
+      aviso = 'Mensagens mais antigas: o celular foi consultado há pouco. Tente de novo em alguns minutos.';
     } else if (st === 'desconectado') {
       historico = 'nao_confirmado';
       aviso = 'WhatsApp desconectado agora: mostrando só o que já estava salvo (mensagens recentes podem estar faltando)';
@@ -340,20 +347,30 @@ app.get('/api/messages', auth, async (req, res) => {
   });
 });
 
-// Busca de mensagens antigas no celular, com memória por conversa:
-// - início já confirmado: não pergunta de novo
-// - primeira página (offset=0) de uma conversa já consultada há pouco: não espera o celular de novo
-//   (quem lê a conversa repetidamente não fica esperando 10 s a cada vez); a próxima página força nova tentativa
+// Busca de mensagens antigas no celular. Cada pedido faz o celular mostrar "sincronizando", então:
+// - início já confirmado (guardado no banco): nunca pergunta de novo
+// - no máximo 1 pedido a cada 20 s no total, e 1 por conversa a cada 2 min
 const inicioConfirmado = new Set();
-const ultimaBusca = new Map(); // chave -> { st, em }
-const INTERVALO_BUSCA = 10 * 60_000;
-async function historicoDoCelular(chave, jids, forcar) {
-  if (inicioConfirmado.has(chave)) return 'completo';
-  const ant = ultimaBusca.get(chave);
-  if (!forcar && ant && Date.now() - ant.em < INTERVALO_BUSCA) return ant.st === 'recebido' ? 'pulado' : 'pulado_falhou';
-  const st = await buscarNoCelular(jids).catch(() => 'erro');
-  if (st !== 'desconectado') ultimaBusca.set(chave, { st, em: Date.now() });
-  return st;
+const ultimaBusca = new Map(); // chave -> momento do último pedido
+let ultimoPedidoGlobal = 0;
+const INTERVALO_CONVERSA = 2 * 60_000, INTERVALO_GLOBAL = 20_000;
+async function inicioJaConfirmado(chave) {
+  if (inicioConfirmado.has(chave)) return true;
+  const r = await q('select 1 from zap.auth where id = $1', ['inicio:' + chave]).catch(() => ({ rows: [] }));
+  if (r.rows.length) inicioConfirmado.add(chave);
+  return r.rows.length > 0;
+}
+function confirmarInicio(chave) {
+  inicioConfirmado.add(chave);
+  q('insert into zap.auth (id, value) values ($1, $2) on conflict (id) do nothing', ['inicio:' + chave, '1']).catch(() => {});
+}
+async function historicoDoCelular(chave, jids) {
+  if (await inicioJaConfirmado(chave)) return 'completo';
+  const agora = Date.now();
+  if (agora - (ultimaBusca.get(chave) || 0) < INTERVALO_CONVERSA || agora - ultimoPedidoGlobal < INTERVALO_GLOBAL) return 'pulado';
+  ultimaBusca.set(chave, agora);
+  ultimoPedidoGlobal = agora;
+  return buscarNoCelular(jids).catch(() => 'erro');
 }
 
 // Baixa a mídia de uma mensagem (imagem, áudio, vídeo, documento, figurinha)
@@ -563,6 +580,7 @@ app.post('/api/send', auth, precisaConexao, async (req, res) => {
     if (!texto?.trim()) return res.status(400).json({ erro: 'texto vazio' });
     const destino = await resolverDestino(req.body);
     const msg = await wa.sock.sendMessage(destino.id, { text: texto });
+    ficarOffline();
     const via = req.get('x-api-key') ? 'api' : 'web';
     await q('insert into zap.send_log (via, chat_jid, phone, text, message_id) values ($1, $2, $3, $4, $5)',
       [via, destino.id, destino.telefone, texto, msg?.key?.id || null]);
