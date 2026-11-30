@@ -1,0 +1,93 @@
+# Contexto completo do Zap Simples
+
+Tudo o que foi decidido, descoberto e configurado ao construir o projeto (17 a 30/11/2026), para quem continuar o trabalho, seja pessoa ou IA.
+O uso da API está no [README](../README.md). O banco está em [schema.sql](schema.sql).
+
+> **Segredos não ficam no repositório.** Senha do painel, chave da API, senha do banco e segredo 2FA ficam nas variáveis de ambiente da Render e no `.env` local, que está no `.gitignore`. Os nomes das variáveis estão em [.env.example](../.env.example).
+
+## O que é
+
+Painel web e API para o WhatsApp **pessoal** do dono, para outra IA ler e mandar mensagens.
+- Login único, sem cadastro.
+- Conecta como "dispositivo vinculado" pelo [Baileys](https://github.com/WhiskeySockets/Baileys), sem navegador.
+- Não é oficial e viola os Termos do WhatsApp; existe risco de ban. A ideia é uso pessoal e em volume baixo.
+
+## Infraestrutura
+
+| O quê | Onde |
+|---|---|
+| Código | GitHub `icaroxavier/zap-simples` (privado), branch `main` |
+| Hospedagem | Render, plano Starter (sempre ligado). Serviço `srv-dbup4cpsrm7s73fiol4g`, workspace `tea-csp7i13gbbvc73etff8g` |
+| URL | https://zap-simples.onrender.com |
+| Deploy | Automático a cada push na `main`. Build `npm install`, start `npm start` |
+| Banco | Supabase Postgres, projeto `spgugzlnqrbgpyxxnilc` (us-east-1), schema `zap`. Conexão pelo pooler em **modo sessão** (porta 5432) |
+| Node | >= 22 (o local usa 26). Projeto em ESM (`"type": "module"`) |
+
+Variáveis de ambiente: `APP_USER`, `APP_PASS`, `API_KEY`, `DATABASE_URL`, `PORT` e, opcionais, `READ_ONLY` e `TOTP_SECRET`.
+
+## Arquivos
+
+| Arquivo | Papel |
+|---|---|
+| `server.js` | Express: login, API, regras de histórico, dados do contato, desligamento no deploy (SIGTERM) |
+| `wa.js` | Conexão Baileys, gravação no banco, cache por conversa, pedido de histórico ao celular, dona da sessão, presença |
+| `pg-auth-state.js` | Sessão do Baileys guardada no Postgres (`zap.auth`) |
+| `db.js` | Pool `pg` e helper `q()` |
+| `interativo.js` | Lê menus (botões, listas, formulários/flows, carrossel) e monta as respostas |
+| `totp.js`, `ativar-2fa.js` | 2FA (TOTP) opcional no login |
+| `index.html` | Tela no estilo WhatsApp, enxuta para IA (sem build, JS puro) |
+| `ferramentas/tela-mock.cjs` | Servidor falso com dados inventados, para testar a tela sem tocar no WhatsApp real |
+| `docs/schema.sql` | Estrutura do banco |
+
+## Histórico das decisões
+
+1. **17/11**: primeira versão com whatsapp-web.js (Chrome headless). Era pesada e instável na hospedagem.
+2. **18/11**: trocou para **Baileys 7.0.0-rc14** com sessão no Postgres, sem navegador. Restos da versão antiga: as pastas `.wwebjs_*` e o `envios.log` locais, que estão no `.gitignore`.
+3. **18/11**: a libsignal (dentro do Baileys) imprimia sessões com **chaves privadas** via `console.log`. O `server.js` filtra essas linhas antes de chegarem aos logs da Render.
+4. **18/11**: menus interativos aparecem e podem ser respondidos (`POST /api/interact`). Formulários (flows) são experimentais: os campos não vêm na mensagem, então usamos os de um envio anterior.
+5. **Política de armazenamento**, pedida pelo dono:
+   - Sempre salvos: a sessão, os contatos, o mapa LID↔telefone e o índice de conversas com a prévia atualizada.
+   - Mensagens: só das conversas que alguém abriu (`chats.cached`). As outras ficam só na memória (até 5.000).
+   - Dados do contato (`/api/contact`) nunca são salvos.
+6. **24/11**: diagnóstico de erro intermitente em `/api/messages`. A resposta não deixava claro se o histórico estava completo. Foram criados os campos `atualizado`, `historico` (`parcial` | `completo` | `nao_confirmado`) e `aviso`.
+7. **24/11**: no deploy, a instância nova e a antiga abriam a mesma sessão e se derrubavam (`connectionReplaced`), deixando o serviço 2 a 4 min fora.
+   - Correção: uma "dona da sessão" no banco (`zap.auth` id `instancia-ativa`), com batida a cada 20 s e vencimento em 75 s.
+   - A instância mais nova vence; a antiga fica "em espera" e não reconecta. O SIGTERM chama `encerrar()`.
+   - Resultado: a troca leva cerca de 1 s.
+8. **24/11**: dados do contato (foto, nomes, número, recado, perfil comercial, grupo).
+   - O catálogo de produtos (`getCatalog`) **nunca respondeu**: deu timeout nas ~25 empresas testadas, tanto pelo LID quanto pelo número.
+   - Por isso ficou opcional (`&produtos=N`) e marcado como experimental.
+9. **28/11**: o dono reclamou que o celular vivia "sincronizando" e que as notificações pararam de chegar.
+   - Causa encontrada: toda leitura de conversa com pouco histórico pedia mensagens antigas ao celular (`fetchMessageHistory`).
+   - Agora só um pedido explícito de página antiga (`offset > 0`) consulta o celular. O limite é 1 pedido a cada 20 s no total e 1 a cada 2 min por conversa. O início confirmado de uma conversa fica salvo (`inicio:` em `zap.auth`).
+   - O Baileys já mandava presença `unavailable` e recibos `inactive`, igual ao WhatsApp Web parado. Mesmo assim, passamos a reforçar o `unavailable` depois de conectar e depois de cada envio.
+   - Os logs mostravam ~5 reconexões por dia, cada uma provocando uma sincronização no celular. Agora toda queda registra o código e o motivo (`conexão caiu (código X: ...) depois de N min`).
+10. **28/11**: tela nova no estilo WhatsApp, com pouco texto para a IA ler (uma conversa ≈ 300 caracteres):
+    - horas em HH:MM e autor só quando muda;
+    - mídia como `[imagem]`;
+    - status só aparece quando está desconectado;
+    - atualização a cada 5 s, só do banco.
+
+## Como as coisas funcionam (detalhes que não estão no README)
+
+- **LID × telefone**: a mesma conversa pode existir como `@lid` e como `@s.whatsapp.net`. `jidsDaConversa()` junta as duas, e `telefoneDe()` resolve o telefone pelo `zap.lid_map` ou pelo Baileys.
+- **Histórico sob demanda**: `buscarNoCelular(jids)` usa como âncora a mensagem salva mais antiga entre todos os ids da conversa e espera até 10 s pela resposta (`syncType 6`). Uma resposta vazia significa que não há mais mensagens.
+- **Envio**: a tela sempre consulta `/api/recipient` e mostra o nome e o telefone reais antes de confirmar. Todo envio vai para `zap.send_log`.
+- **Modo só leitura**: `READ_ONLY=true` bloqueia `/api/send` e `/api/interact`.
+- **Login**: 5 erros por IP a cada 15 min, ou 30 no total, bloqueiam por 15 min. A sessão do navegador fica só na memória, então um deploy pede login de novo. A chave de API continua valendo.
+
+## Regras de segurança combinadas com o dono
+
+- Nunca rodar o servidor local apontando para o banco de produção enquanto a Render está no ar: o WhatsApp derruba uma das conexões. Para testar a tela, use `node ferramentas/tela-mock.cjs .`.
+- Não commitar o `.env`, logs com conteúdo de mensagens (`envios.log`) nem pastas de sessão.
+- Enviar mensagens em nome do dono, apagar dados em massa ou fazer compras só com confirmação explícita dele.
+
+## Pendências e ideias
+
+- **Notificações e "sincronizando"**: falta confirmar com o dono se melhorou depois de 28/11. Se não melhorou, olhar nos logs o código das quedas e atacar as reconexões.
+- **~14,8 mil mensagens** foram salvas por engano antes da política de "só conversas abertas". Ainda não foi decidido se devem ser apagadas; é irreversível e precisa de confirmação.
+- No celular, o dono deve remover o dispositivo antigo "Chrome", da época do whatsapp-web.js, em *Dispositivos conectados*.
+- Testar respostas a menus interativos com uma empresa automatizada real (o dono vai testar).
+- Catálogo de produtos: investigar se o Baileys ainda suporta `getCatalog`, ou testar com uma empresa que sabidamente tem catálogo.
+- Mídia antiga pode não abrir: o link expira e o pedido de reenvio ao celular às vezes falha.
+- Votar em enquetes não é suportado.

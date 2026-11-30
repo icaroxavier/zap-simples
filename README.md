@@ -2,6 +2,8 @@
 
 Painel mínimo para ler e mandar mensagens do seu WhatsApp pessoal, com uma API para outra IA usar.
 
+Contexto completo (decisões, infraestrutura, pendências): [docs/CONTEXTO.md](docs/CONTEXTO.md). Banco: [docs/schema.sql](docs/schema.sql).
+
 - **WhatsApp**: [Baileys](https://github.com/WhiskeySockets/Baileys) (sem navegador; conecta como "dispositivo vinculado").
 - **Banco**: Postgres (Supabase), schema `zap`.
 - **Hospedagem**: Render (serviço Node sempre ligado).
