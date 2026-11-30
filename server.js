@@ -598,6 +598,17 @@ app.use((err, req, res, next) => {
 
 app.listen(PORT, () => console.log(`Abra http://localhost:${PORT}` + (SOMENTE_LEITURA ? ' (modo só leitura)' : '') + (TOTP_SECRET ? ' (2FA ativo)' : '')));
 
+// Plano grátis da Render: o serviço dorme após 15 min sem visitas, e dormindo o WhatsApp desconecta.
+// O servidor se visita pelo endereço público a cada 10 min (a Render conta isso como visita).
+// Reserva: .github/workflows/despertador.yml acorda o site se ele chegar a dormir.
+const URL_PUBLICA = process.env.PUBLIC_URL || process.env.RENDER_EXTERNAL_URL;
+if (URL_PUBLICA) {
+  setInterval(() => {
+    fetch(URL_PUBLICA + '/healthz', { signal: AbortSignal.timeout(15_000) })
+      .catch((e) => console.warn('auto-visita falhou:', e.message));
+  }, 10 * 60_000).unref();
+}
+
 // Deploy no Render: a instância antiga recebe SIGTERM. Fecha o WhatsApp sem reconectar,
 // senão ela e a nova ficam tomando a sessão uma da outra.
 for (const sinal of ['SIGTERM', 'SIGINT']) {

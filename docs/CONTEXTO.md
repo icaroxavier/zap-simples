@@ -17,7 +17,7 @@ Painel web e API para o WhatsApp **pessoal** do dono, para outra IA ler e mandar
 | O quê | Onde |
 |---|---|
 | Código | GitHub `icaroxavier/zap-simples` (privado), branch `main` |
-| Hospedagem | Render, plano Starter (sempre ligado). Serviço `srv-dbup4cpsrm7s73fiol4g`, workspace `tea-csp7i13gbbvc73etff8g` |
+| Hospedagem | Render, plano **Free** desde 30/11/2026 (o Starter foi suspenso por cobrança). Dorme após 15 min sem visitas, então o servidor se visita a cada 10 min (`server.js`) e um GitHub Actions (`.github/workflows/despertador.yml`) o acorda a cada 30 min como reserva. O Free dá 750 h/mês, o bastante para 1 serviço 24 h. Serviço `srv-dbup4cpsrm7s73fiol4g`, workspace `tea-csp7i13gbbvc73etff8g` |
 | URL | https://zap-simples.onrender.com |
 | Deploy | Automático a cada push na `main`. Build `npm install`, start `npm start` |
 | Banco | Supabase Postgres, projeto `spgugzlnqrbgpyxxnilc` (us-east-1), schema `zap`. Conexão pelo pooler em **modo sessão** (porta 5432) |

@@ -1,0 +1,14 @@
+# Acorda o Zap Simples caso o plano grátis da Render o coloque para dormir.
+# O próprio servidor já se visita a cada 10 min; isto é só a reserva.
+# (O GitHub pode atrasar agendamentos em alguns minutos; por isso não é a única defesa.)
+name: despertador
+on:
+  schedule:
+    - cron: '*/30 * * * *' # a cada 30 min: ~1.440 min/mês, dentro dos 2.000 grátis de repo privado
+  workflow_dispatch:
+jobs:
+  visita:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - run: curl -fsS -m 90 --retry 2 https://zap-simples.onrender.com/healthz
