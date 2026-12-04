@@ -1,14 +1,27 @@
 # Zap Simples
 
-Painel mínimo para ler e mandar mensagens do seu WhatsApp pessoal, com uma API para outra IA usar.
+Painel mínimo para ler e mandar mensagens do WhatsApp pessoal, com uma API para outra IA usar. Várias pessoas podem usar: cada uma cria sua conta e conecta o próprio WhatsApp.
 
 Contexto completo (decisões, infraestrutura, pendências): [docs/CONTEXTO.md](docs/CONTEXTO.md). Banco: [docs/schema.sql](docs/schema.sql).
 
 - **WhatsApp**: [Baileys](https://github.com/WhiskeySockets/Baileys) (sem navegador; conecta como "dispositivo vinculado").
-- **Banco**: Postgres (Supabase), schema `zap`.
+- **Banco**: Postgres (Supabase). Contas em `contas.usuarios`; os dados de cada conta ficam num schema só dela (`zap` para a conta principal, `zap_u<id>` para as outras).
 - **Hospedagem**: Render (serviço Node sempre ligado).
 
 > ⚠️ Não oficial = viola os Termos do WhatsApp. Uso pessoal e em volume baixo costuma ser ok, mas existe risco de ban.
+
+## Contas
+
+- **Criar conta**: na tela de login, "Criar conta" (usuário e senha de pelo menos 8 caracteres). Logo em seguida aparece a **chave da API**, uma única vez. Depois é só ler o QR no celular: WhatsApp → Dispositivos conectados.
+- **Conta principal**: criada sozinha na primeira vez a partir de `APP_USER`, `APP_PASS` e `API_KEY`. Fica com os dados que já existiam (schema `zap`) e é a única com 2FA (`TOTP_SECRET`). Não pode ser excluída.
+- **Botão "Conta"**: gerar nova chave de API (a antiga para de funcionar), sair, excluir a conta. Excluir apaga tudo da pessoa e desconecta o WhatsApp dela.
+- **Isolamento**: cada conta tem um schema próprio no banco, e cada requisição só enxerga o schema de quem fez login ou de quem é a chave.
+- **Variáveis**:
+  - `MAX_CONTAS` (padrão 5): cada WhatsApp conectado usa memória do servidor; no plano grátis da Render (512 MB), mais de 5 é arriscado.
+  - `CADASTRO=fechado`: desliga o cadastro.
+  - `CODIGO_CONVITE=...`: só quem tiver o código consegue se cadastrar.
+- Uma conta nova que não lê o QR fica parada e gera outro QR quando a pessoa volta ao painel.
+- Teste local: `MODO_TESTE=1` não conecta o WhatsApp da conta principal nem disputa a sessão com a produção.
 
 ## O que fica salvo
 
@@ -49,11 +62,12 @@ A sessão fica no banco: o mesmo login serve local e na Render, **mas nunca rode
 
 ## API (para a outra IA)
 
-Mande o header `x-api-key: <API_KEY>` em todas as chamadas.
+Mande o header `x-api-key: <sua chave>` em todas as chamadas. Cada conta tem a sua chave, e ela só dá acesso ao WhatsApp daquela conta.
 
 | Ação | Chamada |
 |---|---|
-| Status / QR | `GET /api/status` (inclui `somenteLeitura`) |
+| Status / QR | `GET /api/status` (inclui `somenteLeitura` e `login`) |
+| Minha conta | `GET /api/conta`, `POST /api/conta/nova-chave`, `POST /api/conta/excluir` com `{"pass":"..."}` |
 | Conversas (mais recentes primeiro) | `GET /api/chats?q=nome&limit=10&offset=0` |
 | Buscar contatos (quem conversou por último primeiro) | `GET /api/contacts?q=joao&limit=10&offset=0` |
 | Ler mensagens | `GET /api/messages?id=<id da conversa ou contato>&limit=20&offset=0` |

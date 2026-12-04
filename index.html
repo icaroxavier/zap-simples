@@ -17,6 +17,9 @@
   .h { display: none !important; }
   #login { max-width: 300px; margin: 15vh auto; display: grid; gap: 8px; background: #fff; padding: 20px; border-radius: 8px; }
   #login input { padding: 8px; border: 1px solid #ccc; border-radius: 6px; }
+  #chaveNova { max-width: 420px; margin: 15vh auto; background: #fff; padding: 20px; border-radius: 8px; overflow-wrap: anywhere; }
+  #conta { padding: 8px 14px; border-bottom: 1px solid var(--linha); display: flex; flex-wrap: wrap; gap: 6px; align-items: center; overflow-wrap: anywhere; }
+  code { background: var(--barra); padding: 1px 4px; border-radius: 4px; }
   .btn { background: var(--verde); color: #fff; padding: 7px 14px; border-radius: 18px; }
   .btn2 { color: var(--verde); padding: 4px 8px; }
   .erro { color: #b00020; font-size: 13px; }
@@ -65,17 +68,27 @@
 <body>
 
 <form id="login" class="h" onsubmit="entrar(event)">
-  <b>Zap Simples</b>
+  <b id="loginTitulo">Zap Simples</b>
   <input id="user" placeholder="usuário" autocomplete="username">
   <input id="pass" type="password" placeholder="senha" autocomplete="current-password">
-  <input id="codigo" class="h" placeholder="código 2FA" inputmode="numeric" autocomplete="one-time-code">
-  <button class="btn">Entrar</button>
+  <input id="codigo" class="h" placeholder="código 2FA (se tiver)" inputmode="numeric" autocomplete="one-time-code">
+  <input id="convite" class="h" placeholder="código de convite">
+  <button class="btn" id="btnLogin">Entrar</button>
+  <button type="button" class="btn2 h" id="trocaModo" onclick="trocarModo()">Criar conta</button>
   <div id="loginErro" class="erro"></div>
 </form>
 
+<div id="chaveNova" class="h">
+  <b>Conta pronta</b>
+  <p>Chave da API (aparece só agora; guarde): <code id="chaveTexto"></code></p>
+  <p>Use no header <code>x-api-key</code>. Depois, leia o QR em WhatsApp &gt; Dispositivos conectados.</p>
+  <button class="btn" onclick="fecharChave()">Continuar</button>
+</div>
+
 <div id="app" class="h">
   <aside id="lado">
-    <div class="topo"><b>Conversas</b><span id="estado" class="erro"></span><button class="btn2" onclick="sair()">Sair</button></div>
+    <div class="topo"><b id="quem">Conversas</b><span id="estado" class="erro"></span><button class="btn2" onclick="painelConta()">Conta</button></div>
+    <div id="conta" class="h"></div>
     <input id="busca" type="search" placeholder="Pesquisar ou número">
     <div id="lista"></div>
   </aside>
@@ -120,21 +133,57 @@ async function api(path, opts = {}) {
   return data;
 }
 
-// ---------- Login ----------
+// ---------- Login e cadastro ----------
+let cadastrando = false, infoAuth = {};
 async function mostrarLogin() {
   $('login').classList.remove('h'); $('app').classList.add('h');
-  const info = await fetch('/auth-info').then((r) => r.json()).catch(() => ({}));
-  $('codigo').classList.toggle('h', !info.doisFatores);
+  infoAuth = await fetch('/auth-info').then((r) => r.json()).catch(() => ({}));
+  $('trocaModo').classList.toggle('h', !infoAuth.cadastro);
+  atualizarModo();
 }
+function atualizarModo() {
+  $('loginTitulo').textContent = cadastrando ? 'Criar conta' : 'Zap Simples';
+  $('btnLogin').textContent = cadastrando ? 'Criar conta' : 'Entrar';
+  $('trocaModo').textContent = cadastrando ? 'Já tenho conta' : 'Criar conta';
+  $('pass').autocomplete = cadastrando ? 'new-password' : 'current-password';
+  $('pass').placeholder = cadastrando ? 'senha (mín. 8)' : 'senha';
+  $('codigo').classList.toggle('h', cadastrando || !infoAuth.doisFatores);
+  $('convite').classList.toggle('h', !cadastrando || !infoAuth.convite);
+  $('loginErro').textContent = '';
+}
+function trocarModo() { cadastrando = !cadastrando; atualizarModo(); }
 async function entrar(ev) {
   ev.preventDefault();
   try {
-    await api('/login', { method: 'POST', body: JSON.stringify({ user: $('user').value.trim(), pass: $('pass').value, codigo: $('codigo').value.trim() }) });
+    const corpo = { user: $('user').value.trim(), pass: $('pass').value, codigo: $('codigo').value.trim(), convite: $('convite').value.trim() };
+    const r = await api(cadastrando ? '/cadastro' : '/login', { method: 'POST', body: JSON.stringify(corpo) });
     $('loginErro').textContent = '';
+    if (r.chaveApi) { mostrarChave(r.chaveApi); $('login').classList.add('h'); return; }
     iniciar();
   } catch (e) { $('loginErro').textContent = e.message; }
 }
+function mostrarChave(chave) { $('chaveTexto').textContent = chave; $('chaveNova').classList.remove('h'); }
+function fecharChave() { $('chaveTexto').textContent = ''; $('chaveNova').classList.add('h'); iniciar(); }
 async function sair() { await api('/logout', { method: 'POST' }).catch(() => {}); location.reload(); }
+
+// Minha conta: nova chave de API, sair, excluir
+function painelConta() {
+  const box = $('conta');
+  if (!box.classList.contains('h')) { box.classList.add('h'); return; }
+  box.innerHTML = '';
+  box.append(
+    el('button', { className: 'btn2', textContent: 'Nova chave de API', onclick: async () => {
+      if (!confirm('Gerar uma chave nova? A atual para de funcionar.')) return;
+      try { const r = await api('/api/conta/nova-chave', { method: 'POST' }); box.append(el('div', { style: 'width:100%' }, 'Chave nova (guarde): ', el('code', { textContent: r.chaveApi }))); } catch (e) { alert(e.message); }
+    } }),
+    el('button', { className: 'btn2', textContent: 'Sair', onclick: sair }),
+    el('button', { className: 'btn2', textContent: 'Excluir conta', style: 'color:#b00020', onclick: async () => {
+      const pass = prompt('Excluir a conta apaga todas as suas conversas salvas e desconecta o WhatsApp. Não dá para desfazer. Digite sua senha para confirmar:');
+      if (!pass) return;
+      try { await api('/api/conta/excluir', { method: 'POST', body: JSON.stringify({ pass }) }); location.reload(); } catch (e) { alert(e.message); }
+    } }));
+  box.classList.remove('h');
+}
 
 // ---------- Status: só aparece texto quando NÃO está conectado ----------
 let conectado = false;
@@ -142,8 +191,9 @@ async function status() {
   try {
     const s = await api('/api/status');
     $('login').classList.add('h'); $('app').classList.remove('h');
+    if (s.login) $('quem').textContent = s.login;
     conectado = s.state === 'conectado';
-    $('estado').textContent = conectado ? '' : s.state;
+    $('estado').textContent = conectado ? '' : s.state === 'aguardando_qr' ? 'leia o QR' : s.state === 'parado' || s.state === 'iniciando' ? 'conectando…' : s.state;
     somenteLeitura = !!s.somenteLeitura;
     $('comp').classList.toggle('h', somenteLeitura);
     $('qr').classList.toggle('h', !s.qr || !!aberta);

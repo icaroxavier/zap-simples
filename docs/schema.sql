@@ -102,3 +102,27 @@ alter table zap.contacts enable row level security;
 alter table zap.lid_map  enable row level security;
 alter table zap.messages enable row level security;
 alter table zap.send_log enable row level security;
+
+-- ============================================================================
+-- Contas (várias pessoas). Rodado como administrador do banco (migração contas_multiusuario).
+-- Cada conta nova ganha um schema zap_u<id> com as mesmas tabelas acima; quem cria é o app,
+-- trocando "zap." pelo nome do schema neste arquivo (ver contas.js). A conta original usa o schema zap.
+-- ============================================================================
+grant create on database postgres to zap_app; -- o app cria os schemas das contas novas
+create schema if not exists contas;
+create table if not exists contas.usuarios (
+  id serial primary key,
+  login text unique not null,
+  senha_hash text not null,   -- scrypt
+  chave_hash text unique,     -- sha256 da chave de API (a chave só aparece uma vez)
+  schema text unique,
+  criado_em timestamptz not null default now()
+);
+-- 'instancia-ativa': qual instância do servidor é a dona das conexões (deploy sem disputa)
+create table if not exists contas.controle (id text primary key, value text not null);
+alter table contas.usuarios enable row level security;
+alter table contas.controle enable row level security;
+grant usage on schema contas to zap_app;
+grant select, insert, update, delete on contas.usuarios, contas.controle to zap_app;
+grant usage, select on sequence contas.usuarios_id_seq to zap_app;
+revoke all on schema contas from anon, authenticated;

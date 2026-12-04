@@ -16,6 +16,13 @@ pool.on('error', (e) => console.error('erro no pool do Postgres:', e.message));
 
 export const q = (sql, params) => pool.query(sql, params);
 
+// Consulta de uma conta: o SQL é escrito com "zap." e vira o schema da conta (ex.: zap_u2).
+// Cada conta tem seu próprio schema, então os dados de uma pessoa nunca se misturam com os de outra.
+export function consultaDaConta(schema) {
+  if (!/^zap(_u\d+)?$/.test(schema)) throw new Error('schema inválido: ' + schema);
+  return schema === 'zap' ? q : (sql, params) => pool.query(sql.replace(/\bzap\./g, schema + '.'), params);
+}
+
 // INSERT ... VALUES (...), (...) ON CONFLICT ... em blocos de 300 linhas
 // Junta linhas repetidas (mesma chave) num lote só: o Postgres não aceita a mesma chave 2x no ON CONFLICT.
 // Campos não nulos das linhas mais novas sobrescrevem os anteriores.
@@ -30,7 +37,7 @@ export function dedupe(rows, keyCols) {
   return [...mapa.values()];
 }
 
-export async function upsertMany(table, cols, rows, conflict, updateCols) {
+export async function upsertMany(table, cols, rows, conflict, updateCols, consulta = q) {
   rows = dedupe(rows, conflict.split(',').map((s) => s.trim()));
   if (!rows.length) return;
   for (let i = 0; i < rows.length; i += 300) {
@@ -40,6 +47,6 @@ export async function upsertMany(table, cols, rows, conflict, updateCols) {
     const set = updateCols.length
       ? 'do update set ' + updateCols.map((c) => (c.includes('=') ? c : `${c} = excluded.${c}`)).join(', ')
       : 'do nothing';
-    await pool.query(`insert into zap.${table} (${cols.join(',')}) values ${values.join(',')} on conflict (${conflict}) ${set}`, params);
+    await consulta(`insert into zap.${table} (${cols.join(',')}) values ${values.join(',')} on conflict (${conflict}) ${set}`, params);
   }
 }

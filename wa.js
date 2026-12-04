@@ -7,13 +7,13 @@ import makeWASocket, {
 import { hostname } from 'node:os';
 import pino from 'pino';
 import QRCode from 'qrcode';
-import { dedupe, pool, q, upsertMany } from './db.js';
-import { limparSessao, usePgAuthState } from './pg-auth-state.js';
+import { consultaDaConta, dedupe, pool, q as qGlobal, upsertMany as upsertManyBase } from './db.js';
+import { todas } from './contas.js';
+import { limparSessao, temSessao, usePgAuthState } from './pg-auth-state.js';
 import { lerInterativo, textoDaResposta, TIPOS_INTERATIVOS, TIPOS_RESPOSTA } from './interativo.js';
 
 const logger = pino({ level: process.env.LOG_LEVEL || 'fatal' });
 
-export const wa = { sock: null, state: 'iniciando', qr: null, me: null };
 
 // ---------- Normalização de mensagens ----------
 const TIPO_POR_CONTEUDO = {
@@ -78,6 +78,81 @@ const semMiniatura = (k, v) => (k === 'jpegThumbnail' || k === 'thumbnailDirectP
 function ignorarChat(jid) {
   return !jid || isJidStatusBroadcast(jid) || isJidBroadcast(jid) || isJidNewsletter(jid);
 }
+
+// Teste local (MODO_TESTE=1): não conecta a conta principal (schema zap) nem disputa a sessão com a produção.
+const MODO_TESTE = /^(1|true|sim)$/i.test(process.env.MODO_TESTE || '');
+
+// ---------- Dona da sessão: só uma instância conecta por vez ----------
+// No deploy, a versão nova sobe antes da antiga desligar. As duas usando a mesma sessão se derrubam
+// ("connectionReplaced"). Regra: quem subiu por último é a dona (registrada no banco, com batida a cada 20 s).
+// Quem perde a sessão e não é a dona fica em espera, e só assume se a dona parar de bater.
+const EU = `${process.env.RENDER_INSTANCE_ID || hostname()}-${process.pid}-${Date.now()}`;
+const DONA = 'instancia-ativa';
+const BATIDA_MS = 20_000, VENCE_MS = 75_000;
+let souDona = false;
+let emEspera = false;
+
+async function lerDona() {
+  const r = await qGlobal('select value from contas.controle where id = $1', [DONA]);
+  try { return r.rows[0] ? JSON.parse(r.rows[0].value) : null; } catch { return null; }
+}
+async function marcarDona() {
+  if (MODO_TESTE) { souDona = true; return; } // teste local: não disputa a sessão com a produção
+  await qGlobal('insert into contas.controle (id, value) values ($1, $2) on conflict (id) do update set value = excluded.value',
+    [DONA, JSON.stringify({ eu: EU, batida: Date.now() })]);
+  souDona = true;
+}
+if (!MODO_TESTE) setInterval(async () => {
+  if (encerrando) return;
+  try {
+    const d = await lerDona();
+    if (souDona) {
+      if (d && d.eu !== EU) { souDona = false; return; } // outra instância assumiu; o close cuida do resto
+      await marcarDona();
+    } else if (emEspera && (!d || Date.now() - d.batida > VENCE_MS)) {
+      console.log('a outra instância parou de responder; assumindo a sessão');
+      emEspera = false;
+      await marcarDona();
+      conectarTodas().catch((e) => console.error('falha ao assumir:', e.message));
+    }
+  } catch (e) { console.error('batida da sessão falhou:', e.message); }
+}, BATIDA_MS).unref();
+
+// ---------- Contas: uma conexão de WhatsApp por conta ----------
+let encerrando = false;
+const instancias = new Map(); // id da conta -> instância
+
+export function instanciaDe(u) {
+  let c = instancias.get(u.id);
+  if (!c) { c = criarInstancia(u); instancias.set(u.id, c); }
+  return c;
+}
+// Conecta todas as contas que já leram o QR alguma vez (as outras conectam quando a pessoa abre o painel)
+export async function conectarTodas() {
+  for (const u of await todas()) {
+    const c = instanciaDe(u);
+    if (await temSessao(c.q)) c.conectar().catch((e) => console.error(`[${u.login}] falha ao conectar:`, e.message));
+  }
+}
+// Servidor desligando (deploy): fecha tudo sem reconectar
+export async function encerrarTodas() {
+  encerrando = true;
+  for (const c of instancias.values()) await c.encerrar();
+}
+// Conta excluída: desvincula o aparelho no celular e esquece a instância
+export async function removerInstancia(id) {
+  const c = instancias.get(id);
+  if (!c) return;
+  if (c.wa.sock && c.wa.state === 'conectado') await Promise.race([c.wa.sock.logout().catch(() => {}), new Promise((r) => setTimeout(r, 5000))]);
+  await c.encerrar();
+  instancias.delete(id);
+}
+
+function criarInstancia({ id, login, schema }) {
+const q = consultaDaConta(schema);
+const upsertMany = (tabela, cols, rows, conflito, atualizar) => upsertManyBase(tabela, cols, rows, conflito, atualizar, q);
+const wa = { sock: null, state: 'parado', qr: null, me: null };
+let desligada = false;
 
 // ---------- Gravação no banco ----------
 async function salvarLidMaps(pares) {
@@ -228,7 +303,7 @@ async function salvarMensagens(msgs, { novas = false, usarMemoria = true } = {})
 }
 
 // Alguém abriu a conversa: passa a guardar as mensagens dela e grava o que já está na memória
-export async function ativarCache(jids) {
+async function ativarCache(jids) {
   const r = await q('update zap.chats set cached = true where jid = any($1) and not cached returning jid', [jids]);
   const paraGravar = [];
   for (const jid of jids) {
@@ -249,7 +324,7 @@ export async function ativarCache(jids) {
 // Pede ao celular mensagens mais antigas de uma conversa e espera elas chegarem (até `ms`).
 // `jids`: todos os ids da conversa (telefone e LID). O celular pode responder por qualquer um deles,
 // então a espera fica registrada em todos, e a âncora é a mensagem mais antiga entre eles.
-export async function buscarNoCelular(jids, ms = 10_000) {
+async function buscarNoCelular(jids, ms = 10_000) {
   jids = [].concat(jids);
   if (!wa.sock || wa.state !== 'conectado') return 'desconectado';
   const r = await q('select raw, ts from zap.messages where chat_jid = any($1) order by ts asc limit 1', [jids]);
@@ -276,7 +351,7 @@ export async function buscarNoCelular(jids, ms = 10_000) {
     await wa.sock.fetchMessageHistory(50, ancora.key, Number(r.rows[0].ts));
   } catch (e) {
     limpar();
-    console.error('pedido de histórico falhou:', e.message);
+    console.error(`[${login}]`, 'pedido de histórico falhou:', e.message);
     return 'erro';
   }
   const ok = await chegou;
@@ -293,7 +368,7 @@ async function upsertMensagens(rows) {
     const cols = ['chat_jid', 'id', 'from_me', 'sender_jid', 'push_name', 'ts', 'type', 'body', 'raw'];
     const params = [];
     const values = bloco.map((r) => '(' + cols.map((c) => { params.push(r[c] ?? null); return '$' + params.length; }).join(',') + ')');
-    await pool.query(
+    await q(
       `insert into zap.messages (${cols.join(',')}) values ${values.join(',')}
        on conflict (chat_jid, id) do update set type = excluded.type, body = excluded.body, raw = excluded.raw,
          push_name = coalesce(excluded.push_name, messages.push_name)`, params);
@@ -316,7 +391,7 @@ async function garantirNomeGrupo(jid) {
 // Fila: os eventos chegam muito rápido (sincronização de histórico); gravamos em ordem
 let fila = Promise.resolve();
 const enfileirar = (nome, fn) => {
-  fila = fila.then(fn).catch((e) => console.error(`erro ao gravar ${nome}:`, e.message));
+  fila = fila.then(fn).catch((e) => console.error(`[${login}]`, `erro ao gravar ${nome}:`, e.message));
   return fila;
 };
 
@@ -326,7 +401,7 @@ let conectadoEm = 0;
 // Presença "indisponível": o WhatsApp só manda notificação para o celular quando nenhum aparelho
 // vinculado está "online". O Baileys já manda isso ao conectar; reforçamos depois de conectar e de enviar.
 let timerOffline;
-export function ficarOffline() {
+function ficarOffline() {
   clearTimeout(timerOffline);
   timerOffline = setTimeout(() => {
     if (wa.sock && wa.state === 'conectado') wa.sock.sendPresenceUpdate('unavailable').catch(() => {});
@@ -335,54 +410,20 @@ export function ficarOffline() {
 
 let tentativas = 0;
 let substituicoes = 0; // quantas vezes outra instância tomou a sessão em seguida
-let encerrando = false;
 
 // Desliga a conexão sem reconectar (o Render manda SIGTERM na instância antiga durante o deploy)
-export async function encerrar() {
-  encerrando = true;
+async function encerrar() {
+  desligada = true;
   try { wa.sock?.end(undefined); } catch {}
   wa.state = 'encerrado';
 }
 
-// ---------- Dona da sessão: só uma instância conecta por vez ----------
-// No deploy, a versão nova sobe antes da antiga desligar. As duas usando a mesma sessão se derrubam
-// ("connectionReplaced"). Regra: quem subiu por último é a dona (registrada no banco, com batida a cada 20 s).
-// Quem perde a sessão e não é a dona fica em espera, e só assume se a dona parar de bater.
-const EU = `${process.env.RENDER_INSTANCE_ID || hostname()}-${process.pid}-${Date.now()}`;
-const DONA = 'instancia-ativa';
-const BATIDA_MS = 20_000, VENCE_MS = 75_000;
-let souDona = false;
-let emEspera = false;
 
-async function lerDona() {
-  const r = await q('select value from zap.auth where id = $1', [DONA]);
-  try { return r.rows[0] ? JSON.parse(r.rows[0].value) : null; } catch { return null; }
-}
-async function marcarDona() {
-  await q('insert into zap.auth (id, value) values ($1, $2) on conflict (id) do update set value = excluded.value',
-    [DONA, JSON.stringify({ eu: EU, batida: Date.now() })]);
-  souDona = true;
-}
-setInterval(async () => {
-  if (encerrando) return;
-  try {
-    const d = await lerDona();
-    if (souDona) {
-      if (d && d.eu !== EU) { souDona = false; return; } // outra instância assumiu; o close cuida do resto
-      await marcarDona();
-    } else if (emEspera && (!d || Date.now() - d.batida > VENCE_MS)) {
-      console.log('a outra instância parou de responder; assumindo a sessão');
-      emEspera = false;
-      await marcarDona();
-      conectar().catch((e) => console.error('falha ao assumir:', e.message));
-    }
-  } catch (e) { console.error('batida da sessão falhou:', e.message); }
-}, BATIDA_MS).unref();
-
-export async function conectar() {
-  if (encerrando || emEspera) return;
+async function conectar() {
+  if (encerrando || emEspera || desligada) return;
+  if (MODO_TESTE && schema === 'zap') { wa.state = 'desligada (MODO_TESTE)'; return; }
   if (!souDona) await marcarDona(); // subiu agora (ou assumiu): passa a ser a dona
-  const { state, saveCreds } = await usePgAuthState();
+  const { state, saveCreds } = await usePgAuthState(q);
   const { version } = await fetchLatestBaileysVersion().catch(() => ({ version: undefined }));
 
   const sock = makeWASocket({
@@ -399,7 +440,7 @@ export async function conectar() {
   });
   wa.sock = sock;
 
-  sock.ev.on('creds.update', () => saveCreds().catch((e) => console.error('erro ao salvar sessão:', e.message)));
+  sock.ev.on('creds.update', () => saveCreds().catch((e) => console.error(`[${login}]`, 'erro ao salvar sessão:', e.message)));
 
   sock.ev.on('connection.update', async (u) => {
     if (u.qr) {
@@ -414,20 +455,23 @@ export async function conectar() {
       wa.qr = null;
       wa.me = jidNormalizedUser(sock.user?.id);
       conectadoEm = Date.now();
-      console.log('WhatsApp conectado como', wa.me);
+      console.log(`[${login}]`, 'WhatsApp conectado como', wa.me);
       setTimeout(() => ficarOffline(), 3_000);
     }
     if (u.connection === 'close') {
-      if (encerrando) { wa.state = 'encerrado'; return; } // servidor desligando (deploy): não reconecta
+      if (encerrando || desligada) { wa.state = 'encerrado'; return; } // servidor desligando (deploy) ou conta excluída
+      if (!state.creds.me) { // QR expirou sem ninguém ler: para, e gera outro quando a pessoa abrir o painel
+        wa.state = 'parado'; wa.qr = null; return;
+      }
       const code = u.lastDisconnect?.error?.output?.statusCode;
       const durou = conectadoEm ? Math.round((Date.now() - conectadoEm) / 60_000) : 0;
       conectadoEm = 0;
-      console.warn(`conexão caiu (código ${code ?? '?'}: ${u.lastDisconnect?.error?.message || 'sem detalhe'}) depois de ${durou} min`);
+      console.warn(`[${login}]`, `conexão caiu (código ${code ?? '?'}: ${u.lastDisconnect?.error?.message || 'sem detalhe'}) depois de ${durou} min`);
       let espera = Math.min(30_000, 2_000 * 2 ** Math.min(tentativas++, 4));
       if (code === DisconnectReason.loggedOut) {
-        console.warn('Aparelho desconectado no celular: apagando sessão e gerando novo QR');
+        console.warn(`[${login}]`, 'Aparelho desconectado no celular: apagando sessão e gerando novo QR');
         wa.state = 'desconectado: aparelho removido no celular';
-        await limparSessao();
+        await limparSessao(q);
       } else if (code === DisconnectReason.connectionReplaced) {
         // outra instância abriu a mesma sessão. Se ela é a dona registrada (ex.: a versão nova de um deploy),
         // esta fica em espera e não reconecta.
@@ -436,18 +480,18 @@ export async function conectar() {
           souDona = false;
           emEspera = true;
           wa.state = 'em espera (outra instância assumiu a sessão)';
-          console.warn('outra instância assumiu a sessão; esta fica em espera');
+          console.warn(`[${login}]`, 'outra instância assumiu a sessão; esta fica em espera');
           return;
         }
         // não é outra instância nossa (ex.: rodando no PC): reconecta, mas espera bem mais a cada vez
         substituicoes++;
         espera = Math.min(10 * 60_000, 30_000 * 2 ** Math.min(substituicoes - 1, 5));
-        console.warn(`sessão aberta em outro lugar; tento de novo em ${Math.round(espera / 1000)} s`);
+        console.warn(`[${login}]`, `sessão aberta em outro lugar; tento de novo em ${Math.round(espera / 1000)} s`);
         wa.state = 'reconectando';
       } else {
         wa.state = 'reconectando';
       }
-      setTimeout(() => conectar().catch((e) => console.error('falha ao reconectar:', e.message)), espera);
+      setTimeout(() => conectar().catch((e) => console.error(`[${login}]`, 'falha ao reconectar:', e.message)), espera);
     }
   });
 
@@ -461,7 +505,7 @@ export async function conectar() {
       avisarHistorico(new Set((messages || []).map((m) => m.key?.remoteJid && jidNormalizedUser(m.key.remoteJid))));
       // resposta sob demanda vazia = não há mensagens mais antigas: libera quem estava esperando
       if (syncType === 6 && !messages?.length) avisarHistorico([...esperandoHistorico.keys()]);
-      console.log(`histórico (tipo ${syncType}${progress != null ? `, ${progress}%` : ''}): ${chats?.length || 0} conversas, ${contacts?.length || 0} contatos, ${n} mensagens`);
+      console.log(`[${login}]`, `histórico (tipo ${syncType}${progress != null ? `, ${progress}%` : ''}): ${chats?.length || 0} conversas, ${contacts?.length || 0} contatos, ${n} mensagens`);
     }));
   sock.ev.on('lid-mapping.update', (m) => enfileirar('lid', () => salvarLidMaps([m])));
   sock.ev.on('contacts.upsert', (c) => enfileirar('contatos', () => salvarContatos(c)));
@@ -485,7 +529,7 @@ export async function conectar() {
 }
 
 // ---------- Ações usadas pela API ----------
-export async function enviarConteudo(jid, content, quoted) {
+async function enviarConteudo(jid, content, quoted) {
   const msg = generateWAMessageFromContent(jid, content, { userJid: wa.me, quoted });
   await wa.sock.relayMessage(jid, msg.message, { messageId: msg.key.id });
   ficarOffline();
@@ -493,7 +537,7 @@ export async function enviarConteudo(jid, content, quoted) {
   return msg;
 }
 
-export async function telefoneDe(jid) {
+async function telefoneDe(jid) {
   if (!jid) return null;
   if (jid.endsWith('@s.whatsapp.net')) return '+' + jid.split('@')[0];
   if (isLidUser(jid)) {
@@ -508,7 +552,7 @@ export async function telefoneDe(jid) {
   return null;
 }
 
-export async function baixarMidia(raw) {
+async function baixarMidia(raw) {
   const m = JSON.parse(raw, BufferJSON.reviver);
   const content = normalizeMessageContent(m.message);
   const ct = getContentType(content);
@@ -534,4 +578,12 @@ export async function baixarMidia(raw) {
   return { buffer, mimetype: c?.mimetype || 'application/octet-stream', filename: c?.fileName || null };
 }
 
-export { pool };
+// Começa a conectar se ainda não começou (ex.: conta nova abrindo o painel para ler o QR)
+function garantir() {
+  if (wa.state !== 'parado' || encerrando || emEspera || desligada) return;
+  wa.state = 'iniciando';
+  conectar().catch((e) => { wa.state = 'erro: ' + e.message; });
+}
+
+return { id, login, schema, q, wa, conectar, garantir, encerrar, ativarCache, buscarNoCelular, enviarConteudo, telefoneDe, baixarMidia, ficarOffline };
+}

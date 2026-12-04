@@ -7,8 +7,8 @@ O uso da API está no [README](../README.md). O banco está em [schema.sql](sche
 
 ## O que é
 
-Painel web e API para o WhatsApp **pessoal** do dono, para outra IA ler e mandar mensagens.
-- Login único, sem cadastro.
+Painel web e API para o WhatsApp **pessoal**, para outra IA ler e mandar mensagens.
+- Desde 03/12/2026 tem cadastro: várias pessoas, cada uma com login, chave de API e o próprio WhatsApp. Antes era login único.
 - Conecta como "dispositivo vinculado" pelo [Baileys](https://github.com/WhiskeySockets/Baileys), sem navegador.
 - Não é oficial e viola os Termos do WhatsApp; existe risco de ban. A ideia é uso pessoal e em volume baixo.
 
@@ -29,6 +29,7 @@ Variáveis de ambiente: `APP_USER`, `APP_PASS`, `API_KEY`, `DATABASE_URL`, `PORT
 
 | Arquivo | Papel |
 |---|---|
+| `contas.js` | Cadastro, senhas (scrypt), chaves de API (sha256), criação e exclusão do schema de cada conta |
 | `server.js` | Express: login, API, regras de histórico, dados do contato, desligamento no deploy (SIGTERM) |
 | `wa.js` | Conexão Baileys, gravação no banco, cache por conversa, pedido de histórico ao celular, dona da sessão, presença |
 | `pg-auth-state.js` | Sessão do Baileys guardada no Postgres (`zap.auth`) |
@@ -67,6 +68,15 @@ Variáveis de ambiente: `APP_USER`, `APP_PASS`, `API_KEY`, `DATABASE_URL`, `PORT
     - mídia como `[imagem]`;
     - status só aparece quando está desconectado;
     - atualização a cada 5 s, só do banco.
+
+11. **30/11**: a Render suspendeu o serviço por cobrança. Foi criado o "despertador" para o plano grátis: o servidor se visita a cada 10 min e há um GitHub Actions de reserva a cada 30 min. Falta o dono trocar o plano para Free e regularizar a conta na Render.
+12. **03/12**: várias contas. Decisões:
+    - **Um schema por conta** (`zap_u<id>`), em vez de uma coluna `user_id` em todas as tabelas. O código continua escrevendo SQL com `zap.`, e `consultaDaConta(schema)` (db.js) troca pelo schema da conta. Assim o isolamento não depende de lembrar um `where user_id` em cada consulta.
+    - `wa.js` virou uma fábrica: `criarInstancia(conta)` tem estado próprio (socket, memória, filas). Só a "dona da sessão" é global e passou para `contas.controle`.
+    - No `server.js`, cada requisição autenticada roda dentro da conta via `AsyncLocalStorage`; `q`, `wa` e companhia apontam para a conta da requisição.
+    - O papel do banco `zap_app` ganhou `CREATE` no banco, para criar os schemas das contas novas (migração `contas_multiusuario`). Ele tem `bypassrls`, e a API pública do Supabase não vê nada.
+    - A conta principal é semeada de `APP_USER`/`APP_PASS`/`API_KEY` e continua com o schema `zap`.
+    - Limites: `MAX_CONTAS` (5 por padrão, por causa da memória), 3 cadastros por IP por hora, e um QR não lido para a conexão até a pessoa voltar.
 
 ## Como as coisas funcionam (detalhes que não estão no README)
 

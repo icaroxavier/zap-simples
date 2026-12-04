@@ -1,16 +1,30 @@
 import express from 'express';
 import crypto from 'node:crypto';
 import { BufferJSON, isJidGroup, jidNormalizedUser } from 'baileys';
-import { q } from './db.js';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { verificarTotp } from './totp.js';
-import { ativarCache, baixarMidia, buscarNoCelular, conectar, encerrar, enviarConteudo, ficarOffline, infoMensagem, previa, telefoneDe, wa } from './wa.js';
+import { conectarTodas, encerrarTodas, infoMensagem, instanciaDe, previa, removerInstancia } from './wa.js';
+import * as contas from './contas.js';
 import { lerInterativo, montarResposta, textoDaResposta, TIPOS_INTERATIVOS, TIPOS_RESPOSTA } from './interativo.js';
 
-const { APP_USER, APP_PASS, API_KEY, PORT = 3000 } = process.env;
-if (!APP_USER || !APP_PASS || !API_KEY) {
-  console.error('Defina APP_USER, APP_PASS e API_KEY no .env');
-  process.exit(1);
-}
+const { APP_USER, PORT = 3000 } = process.env;
+
+// Cada requisição autenticada roda "dentro" da conta de quem chamou (AsyncLocalStorage).
+// As funções abaixo sempre usam a conta da requisição atual, então um usuário nunca vê dados de outro.
+const contaAtual = new AsyncLocalStorage();
+const C = () => {
+  const c = contaAtual.getStore();
+  if (!c) throw new Error('requisição sem conta');
+  return c;
+};
+const q = (sql, params) => C().q(sql, params);
+const wa = new Proxy({}, { get: (_, k) => C().wa[k] });
+const ativarCache = (...a) => C().ativarCache(...a);
+const baixarMidia = (...a) => C().baixarMidia(...a);
+const buscarNoCelular = (...a) => C().buscarNoCelular(...a);
+const enviarConteudo = (...a) => C().enviarConteudo(...a);
+const ficarOffline = (...a) => C().ficarOffline(...a);
+const telefoneDe = (...a) => C().telefoneDe(...a);
 process.on('unhandledRejection', (e) => console.error('erro não tratado:', e?.message || e));
 
 // A biblioteca de criptografia do Baileys (libsignal) imprime sessões inteiras, com chaves
@@ -25,12 +39,19 @@ for (const metodo of ['log', 'info', 'warn']) {
   };
 }
 
-conectar().catch((e) => { console.error('falha ao iniciar WhatsApp:', e); wa.state = 'erro: ' + e.message; });
+contas.prepararBanco().then(conectarTodas).catch((e) => console.error('falha ao iniciar:', e));
 
-// ---------- Auth (login único + chave de API + 2FA opcional) ----------
+// ---------- Contas, login e chave de API ----------
+// Login por usuário e senha (cookie) ou pela chave de API de cada conta (header x-api-key).
+// 2FA (TOTP_SECRET) vale só para a conta principal (APP_USER).
 const TOTP_SECRET = process.env.TOTP_SECRET || '';
 const SOMENTE_LEITURA = /^(1|true|sim|yes)$/i.test(process.env.READ_ONLY || '');
-const sessions = new Set();
+// Cadastro: aberto por padrão, até MAX_CONTAS contas (cada WhatsApp conectado usa memória do servidor).
+// CADASTRO=fechado desliga; CODIGO_CONVITE=... exige esse código para se cadastrar.
+const CADASTRO_ABERTO = !/^(fechado|nao|não|false|0)$/i.test(process.env.CADASTRO || '');
+const MAX_CONTAS = Number(process.env.MAX_CONTAS) || 5;
+const CODIGO_CONVITE = process.env.CODIGO_CONVITE || '';
+const sessions = new Map(); // token do cookie -> id da conta
 const safeEq = (a = '', b = '') => {
   const x = Buffer.from(String(a)), y = Buffer.from(String(b));
   return x.length === y.length && crypto.timingSafeEqual(x, y);
@@ -51,11 +72,18 @@ function tentativas(ip) {
   if (lista.length >= 5) return { bloqueado: true, ate: lista[0] + JANELA };
   return { bloqueado: false, restantes: 5 - lista.length };
 }
+// Cadastro: no máximo 3 contas novas por IP por hora
+const cadastrosPorIp = new Map();
 
-function auth(req, res, next) {
-  if (safeEq(req.get('x-api-key'), API_KEY)) return next();
-  if (sessions.has(cookieToken(req))) return next();
-  res.status(401).json({ erro: 'não autenticado' });
+async function auth(req, res, next) {
+  let u = null;
+  const chave = req.get('x-api-key');
+  if (chave) u = await contas.porChave(chave).catch(() => null);
+  else if (sessions.has(cookieToken(req))) u = await contas.porId(sessions.get(cookieToken(req))).catch(() => null);
+  if (!u?.schema) return res.status(401).json({ erro: 'não autenticado' });
+  const conta = instanciaDe(u);
+  req.conta = conta;
+  contaAtual.run(conta, next);
 }
 function precisaConexao(req, res, next) {
   if (wa.state !== 'conectado') return res.status(503).json({ erro: 'WhatsApp não conectado', state: wa.state });
@@ -66,22 +94,31 @@ const app = express();
 app.set('trust proxy', 1); // atrás do proxy HTTPS da Render
 app.use(express.json());
 
-app.get('/auth-info', (req, res) => res.json({ doisFatores: !!TOTP_SECRET }));
+app.get('/auth-info', async (req, res) => {
+  const cheio = await contas.totalContas().then((n) => n >= MAX_CONTAS).catch(() => true);
+  res.json({ doisFatores: !!TOTP_SECRET, cadastro: CADASTRO_ABERTO && !cheio, convite: !!CODIGO_CONVITE });
+});
 app.get('/healthz', (req, res) => res.json({ ok: true }));
 
-app.post('/login', (req, res) => {
+function abrirSessao(res, req, id) {
+  const token = crypto.randomBytes(24).toString('hex');
+  sessions.set(token, id);
+  res.setHeader('Set-Cookie', `sid=${token}; HttpOnly; SameSite=Strict; Path=/${req.secure ? '; Secure' : ''}`);
+}
+
+app.post('/login', async (req, res) => {
   const ip = ipDe(req);
   const t = tentativas(ip);
   if (t.bloqueado) {
     return res.status(429).json({ erro: `muitas tentativas erradas, tente de novo em ${Math.ceil((t.ate - Date.now()) / 60_000)} min` });
   }
-  const okSenha = safeEq(req.body.user, APP_USER) && safeEq(req.body.pass, APP_PASS);
-  const okTotp = !TOTP_SECRET || verificarTotp(TOTP_SECRET, req.body.codigo);
+  const u = await contas.porLogin(req.body.user).catch(() => null);
+  const okSenha = !!u && await contas.conferirSenha(req.body.pass, u.senha_hash);
+  const principal = !!u && !!APP_USER && u.login === APP_USER.toLowerCase();
+  const okTotp = !TOTP_SECRET || !principal || verificarTotp(TOTP_SECRET, req.body.codigo);
   if (okSenha && okTotp) {
     falhas.delete(ip);
-    const token = crypto.randomBytes(24).toString('hex');
-    sessions.add(token);
-    res.setHeader('Set-Cookie', `sid=${token}; HttpOnly; SameSite=Strict; Path=/${req.secure ? '; Secure' : ''}`);
+    abrirSessao(res, req, u.id);
     return res.json({ ok: true });
   }
   falhas.get(ip).push(Date.now());
@@ -93,16 +130,59 @@ app.post('/login', (req, res) => {
     erro: r.bloqueado ? `${qual}; login bloqueado por 15 min` : `${qual} (${r.restantes} ${r.restantes === 1 ? 'tentativa restante' : 'tentativas restantes'})`,
   });
 });
+
+app.post('/cadastro', async (req, res) => {
+  if (!CADASTRO_ABERTO) return res.status(403).json({ erro: 'cadastro fechado' });
+  if (CODIGO_CONVITE && !safeEq(req.body.convite, CODIGO_CONVITE)) return res.status(403).json({ erro: 'código de convite inválido' });
+  const ip = ipDe(req);
+  const recentes = (cadastrosPorIp.get(ip) || []).filter((t) => Date.now() - t < 3_600_000);
+  if (recentes.length >= 3) return res.status(429).json({ erro: 'muitos cadastros deste endereço; tente mais tarde' });
+  try {
+    if (await contas.totalContas() >= MAX_CONTAS) return res.status(403).json({ erro: `limite de ${MAX_CONTAS} contas atingido` });
+    const { usuario, chave } = await contas.criarConta(req.body.user, req.body.pass);
+    cadastrosPorIp.set(ip, [...recentes, Date.now()]);
+    console.log(`conta nova: ${usuario.login} (${usuario.schema})`);
+    abrirSessao(res, req, usuario.id);
+    res.json({ ok: true, login: usuario.login, chaveApi: chave });
+  } catch (e) {
+    res.status(e.status || 500).json({ erro: e.message });
+  }
+});
+
 app.post('/logout', (req, res) => {
   sessions.delete(cookieToken(req));
   res.setHeader('Set-Cookie', 'sid=; Max-Age=0; Path=/');
   res.json({ ok: true });
 });
 
+// Minha conta: ver login, gerar nova chave de API (a antiga para de funcionar), excluir a conta
+app.get('/api/conta', auth, (req, res) => res.json({ login: req.conta.login }));
+app.post('/api/conta/nova-chave', auth, async (req, res) => {
+  res.json({ chaveApi: await contas.trocarChave(req.conta.id) });
+});
+app.post('/api/conta/excluir', auth, async (req, res) => {
+  try {
+    const u = await contas.porLogin(req.conta.login);
+    if (!u || !(await contas.conferirSenha(req.body.pass, u.senha_hash))) return res.status(401).json({ erro: 'senha incorreta' });
+    if (u.schema === 'zap') return res.status(400).json({ erro: 'a conta principal não pode ser excluída' });
+    await removerInstancia(u.id);
+    await contas.excluirConta(u);
+    for (const [t, id] of sessions) if (id === u.id) sessions.delete(t);
+    console.log(`conta excluída: ${u.login}`);
+    res.setHeader('Set-Cookie', 'sid=; Max-Age=0; Path=/');
+    res.json({ ok: true });
+  } catch (e) {
+    res.status(e.status || 500).json({ erro: e.message });
+  }
+});
+
 app.get('/', (req, res) => res.sendFile('index.html', { root: import.meta.dirname }));
 
 // ---------- API (usada pela página e pela outra IA) ----------
-app.get('/api/status', auth, (req, res) => res.json({ state: wa.state, qr: wa.qr, somenteLeitura: SOMENTE_LEITURA }));
+app.get('/api/status', auth, (req, res) => {
+  req.conta.garantir(); // conta nova ou QR expirado: começa a conectar para gerar o QR
+  res.json({ state: wa.state, qr: wa.qr, somenteLeitura: SOMENTE_LEITURA, login: req.conta.login });
+});
 
 const pag = (req, padrao, max) => ({
   limit: Math.min(Math.max(Number(req.query.limit) || padrao, 1), max),
@@ -350,26 +430,27 @@ app.get('/api/messages', auth, async (req, res) => {
 // Busca de mensagens antigas no celular. Cada pedido faz o celular mostrar "sincronizando", então:
 // - início já confirmado (guardado no banco): nunca pergunta de novo
 // - no máximo 1 pedido a cada 20 s no total, e 1 por conversa a cada 2 min
-const inicioConfirmado = new Set();
-const ultimaBusca = new Map(); // chave -> momento do último pedido
-let ultimoPedidoGlobal = 0;
+const inicioConfirmado = new Set(); // "schema:chave"
+const ultimaBusca = new Map(); // "schema:chave" -> momento do último pedido
+const ultimoPedido = new Map(); // schema -> momento do último pedido (de qualquer conversa)
 const INTERVALO_CONVERSA = 2 * 60_000, INTERVALO_GLOBAL = 20_000;
 async function inicioJaConfirmado(chave) {
-  if (inicioConfirmado.has(chave)) return true;
+  if (inicioConfirmado.has(C().schema + ':' + chave)) return true;
   const r = await q('select 1 from zap.auth where id = $1', ['inicio:' + chave]).catch(() => ({ rows: [] }));
-  if (r.rows.length) inicioConfirmado.add(chave);
+  if (r.rows.length) inicioConfirmado.add(C().schema + ':' + chave);
   return r.rows.length > 0;
 }
 function confirmarInicio(chave) {
-  inicioConfirmado.add(chave);
+  inicioConfirmado.add(C().schema + ':' + chave);
   q('insert into zap.auth (id, value) values ($1, $2) on conflict (id) do nothing', ['inicio:' + chave, '1']).catch(() => {});
 }
 async function historicoDoCelular(chave, jids) {
   if (await inicioJaConfirmado(chave)) return 'completo';
   const agora = Date.now();
-  if (agora - (ultimaBusca.get(chave) || 0) < INTERVALO_CONVERSA || agora - ultimoPedidoGlobal < INTERVALO_GLOBAL) return 'pulado';
-  ultimaBusca.set(chave, agora);
-  ultimoPedidoGlobal = agora;
+  const k = C().schema + ':' + chave;
+  if (agora - (ultimaBusca.get(k) || 0) < INTERVALO_CONVERSA || agora - (ultimoPedido.get(C().schema) || 0) < INTERVALO_GLOBAL) return 'pulado';
+  ultimaBusca.set(k, agora);
+  ultimoPedido.set(C().schema, agora);
   return buscarNoCelular(jids).catch(() => 'erro');
 }
 
@@ -596,7 +677,7 @@ app.use((err, req, res, next) => {
   res.status(500).json({ erro: err?.message || 'erro interno' });
 });
 
-app.listen(PORT, () => console.log(`Abra http://localhost:${PORT}` + (SOMENTE_LEITURA ? ' (modo só leitura)' : '') + (TOTP_SECRET ? ' (2FA ativo)' : '')));
+app.listen(PORT, () => console.log(`Abra http://localhost:${PORT}` + (SOMENTE_LEITURA ? ' (modo só leitura)' : '') + (TOTP_SECRET ? ' (2FA na conta principal)' : '') + (CADASTRO_ABERTO ? ` (cadastro aberto, até ${MAX_CONTAS} contas)` : '')));
 
 // Plano grátis da Render: o serviço dorme após 15 min sem visitas, e dormindo o WhatsApp desconecta.
 // O servidor se visita pelo endereço público a cada 10 min (a Render conta isso como visita).
@@ -613,8 +694,8 @@ if (URL_PUBLICA) {
 // senão ela e a nova ficam tomando a sessão uma da outra.
 for (const sinal of ['SIGTERM', 'SIGINT']) {
   process.on(sinal, async () => {
-    console.log(`${sinal} recebido: encerrando a conexão do WhatsApp`);
-    await encerrar();
+    console.log(`${sinal} recebido: encerrando as conexões do WhatsApp`);
+    await encerrarTodas();
     setTimeout(() => process.exit(0), 1500); // dá tempo de terminar gravações pendentes
   });
 }
