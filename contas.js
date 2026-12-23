@@ -49,6 +49,27 @@ export async function prepararBanco() {
   }
 }
 
+// Contas criadas antes da coluna `archived` (22/12/2026): acrescenta a coluna e refaz a visão.
+// O schema `zap` em produção é do administrador do banco, então lá isso foi feito por migração.
+export async function atualizarSchemas() {
+  const visao = /create or replace view zap\.chat_view[\s\S]*?;/.exec(readFileSync(new URL('./docs/schema.sql', import.meta.url), 'utf8'))[0];
+  for (const u of await todas()) {
+    const tem = await q("select 1 from pg_attribute where attrelid = to_regclass($1) and attname = 'archived' and not attisdropped", [u.schema + '.chat_view']);
+    if (tem.rows.length) continue;
+    const cli = await pool.connect();
+    try {
+      await cli.query('begin');
+      await cli.query(`alter table ${u.schema}.chats add column if not exists archived boolean not null default false`);
+      await cli.query(visao.replace(/\bzap\./g, u.schema + '.'));
+      await cli.query('commit');
+      console.log(`banco atualizado: ${u.schema}`);
+    } catch (e) {
+      await cli.query('rollback').catch(() => {});
+      console.error(`não deu para atualizar o schema ${u.schema}:`, e.message);
+    } finally { cli.release(); }
+  }
+}
+
 export const LOGIN_VALIDO = /^[a-z0-9_.-]{3,30}$/;
 
 // Cria a conta e o schema dela (tabelas iguais às do schema zap). Devolve { usuario, chave }.

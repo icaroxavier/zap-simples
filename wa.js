@@ -159,7 +159,7 @@ const upsertMany = (tabela, cols, rows, conflito, atualizar) => upsertManyBase(t
 // o cursor é "<época>.<versao>". A época muda quando o servidor reinicia, e aí quem consulta recarrega a lista.
 const EPOCA = randomBytes(4).toString('hex');
 let versao = 0;
-const mudancas = new Map(); // chat_jid -> { v, mensagem?, edicao? } (versão da última mudança de cada tipo)
+const mudancas = new Map(); // chat_jid -> { v, mensagem?, edicao?, arquivo? } (versão da última mudança de cada tipo)
 const ouvintes = new Set(); // consultas em espera (long polling)
 let timerAviso = null;
 function acordar() {
@@ -185,7 +185,7 @@ function novidadesDesde(c) {
   const n = lerCursor(c);
   if (n == null) return null;
   return [...mudancas].filter(([, m]) => m.v > n)
-    .map(([jid, m]) => ({ jid, tipos: ['mensagem', 'edicao'].filter((t) => m[t] > n) }));
+    .map(([jid, m]) => ({ jid, tipos: ['mensagem', 'edicao', 'arquivo'].filter((t) => m[t] > n) }));
 }
 // Espera até `ms` por qualquer mudança (inclusive conectar/desconectar). `res`: desiste se o cliente for embora.
 function esperarNovidade(c, ms, res) {
@@ -199,13 +199,16 @@ function esperarNovidade(c, ms, res) {
 }
 
 // Estado e QR também contam como novidade: quem está esperando fica sabendo na hora
-let estado = 'parado', qrAtual = null;
+let estado = 'parado', qrAtual = null, sincronizando = false;
 const wa = {
   sock: null, me: null,
   get state() { return estado; },
   set state(s) { if (s !== estado) { estado = s; versao++; acordar(); } },
   get qr() { return qrAtual; },
   set qr(q) { if (q !== qrAtual) { qrAtual = q; versao++; acordar(); } },
+  // acabou de ler o QR e o celular ainda está mandando as conversas
+  get sincronizando() { return sincronizando; },
+  set sincronizando(s) { if (s !== sincronizando) { sincronizando = s; versao++; acordar(); } },
 };
 let desligada = false;
 
@@ -246,6 +249,38 @@ async function salvarChats(chats, { absoluto = false } = {}) {
     'last_ts = greatest(chats.last_ts, excluded.last_ts)', 'updated_at = now()',
   ]);
   for (const r of rows) marcar(r.jid);
+  // hasOwn: o protobuf devolve um padrão quando o WhatsApp não mandou o campo
+  for (const c of chats) if (absoluto && c?.id && Object.hasOwn(c, 'archived') && typeof c.archived === 'boolean') await salvarArquivada(c.id, c.archived);
+}
+
+// Arquivou ou desarquivou. Vale para os dois ids da pessoa (telefone e LID)
+async function salvarArquivada(id, arquivada) {
+  const jid = jidNormalizedUser(id);
+  const r = await q(`update zap.chats set archived = $2 where archived <> $2 and (jid = $1
+    or jid in (select lid from zap.lid_map where pn = $1) or jid in (select pn from zap.lid_map where lid = $1)) returning jid`, [jid, arquivada]);
+  for (const x of r.rows) marcar(x.jid, 'arquivo');
+}
+// O WhatsApp só manda o que mudou desde a última vez. Quem já estava conectado antes de guardarmos as arquivadas
+// precisa reler o registro do começo ('regular_low', onde elas ficam). Uma vez por vínculo.
+const LIDAS = 'arquivadas-lidas';
+let timerArquivadas;
+function lerArquivadasEm(ms) {
+  clearTimeout(timerArquivadas);
+  timerArquivadas = setTimeout(async () => {
+    const sock = wa.sock;
+    if (!sock || wa.state !== 'conectado') return;
+    try {
+      if ((await q('select 1 from zap.auth where id = $1', [LIDAS])).rows.length) return;
+      await sock.authState.keys.set({ 'app-state-sync-version': { regular_low: null } });
+      await sock.resyncAppState(['regular_low'], true);
+      await q('insert into zap.auth (id, value) values ($1, $2) on conflict (id) do nothing', [LIDAS, '1']);
+      await enfileirar('arquivadas', async () => {
+        const n = await q('select count(*)::int as n from zap.chats where archived');
+        console.log(`[${login}]`, `arquivadas lidas do WhatsApp: ${n.rows[0].n}`);
+      });
+    } catch (e) { console.error(`[${login}]`, 'não deu para ler as arquivadas:', e.message); }
+  }, ms);
+  timerArquivadas.unref();
 }
 
 // ---------- Mensagens: cache sob demanda ----------
@@ -466,6 +501,8 @@ const enfileirar = (nome, fn) => {
 
 // ---------- Conexão ----------
 let conectadoEm = 0;
+let vinculoNovo = false, timerSincronia; // leu o QR agora: o celular vai mandar o histórico inicial
+function fimDaSincronia() { clearTimeout(timerSincronia); wa.sincronizando = false; }
 
 // Presença "indisponível": o WhatsApp só manda notificação para o celular quando nenhum aparelho
 // vinculado está "online". O Baileys já manda isso ao conectar; reforçamos depois de conectar e de enviar.
@@ -516,7 +553,15 @@ async function conectar() {
       wa.state = 'aguardando_qr';
       wa.qr = await QRCode.toDataURL(u.qr);
     }
+    if (u.isNewLogin) vinculoNovo = true;
     if (u.connection === 'open') {
+      if (vinculoNovo) {
+        vinculoNovo = false;
+        wa.sincronizando = true;
+        clearTimeout(timerSincronia);
+        timerSincronia = setTimeout(fimDaSincronia, 2 * 60_000); // se o histórico não vier, não fica avisando para sempre
+        timerSincronia.unref();
+      } else lerArquivadasEm(5_000);
       tentativas = 0;
       // ficou de pé por 2 min sem ninguém tomar a sessão: zera a contagem de substituições
       setTimeout(() => { if (wa.sock === sock && wa.state === 'conectado') substituicoes = 0; }, 120_000);
@@ -528,6 +573,7 @@ async function conectar() {
       setTimeout(() => ficarOffline(), 3_000);
     }
     if (u.connection === 'close') {
+      fimDaSincronia();
       if (encerrando || desligada) { wa.state = 'encerrado'; return; } // servidor desligando (deploy) ou conta excluída
       if (!state.creds.me) { // QR expirou sem ninguém ler: para, e gera outro quando a pessoa abrir o painel
         wa.state = 'parado'; wa.qr = null; return;
@@ -571,6 +617,8 @@ async function conectar() {
       if (chats?.length) await salvarChats(chats, { absoluto: true });
       // sincronização inicial: só atualiza a lista de conversas/prévias; sob demanda (6): guarda (a conversa foi aberta)
       const n = await salvarMensagens(messages || [], { usarMemoria: false });
+      // 0 = histórico inicial (INITIAL_BOOTSTRAP), já gravado. As arquivadas vêm depois, com as conversas já no banco
+      if (syncType === 0) { fimDaSincronia(); lerArquivadasEm(30_000); }
       avisarHistorico(new Set((messages || []).map((m) => m.key?.remoteJid && jidNormalizedUser(m.key.remoteJid))));
       // resposta sob demanda vazia = não há mensagens mais antigas: libera quem estava esperando
       if (syncType === 6 && !messages?.length) avisarHistorico([...esperandoHistorico.keys()]);
@@ -587,6 +635,7 @@ async function conectar() {
       if (u.unreadCount === 0) await q('update zap.chats set unread = 0 where jid = $1', [jid]); // lida no celular
       if (u.name) await q('update zap.chats set name = $2 where jid = $1', [jid, u.name]);
       if (u.unreadCount === 0 || u.name) marcar(jid);
+      if (typeof u.archived === 'boolean') await salvarArquivada(jid, u.archived);
     }
   }));
   sock.ev.on('groups.update', (gs) => enfileirar('grupos', async () => {
@@ -658,5 +707,5 @@ function garantir() {
   conectar().catch((e) => { wa.state = 'erro: ' + e.message; });
 }
 
-return { id, login, schema, q, wa, conectar, garantir, encerrar, ativarCache, buscarNoCelular, enviarConteudo, telefoneDe, baixarMidia, ficarOffline, cursor, novidadesDesde, esperarNovidade };
+return { id, login, schema, q, wa, conectar, garantir, encerrar, ativarCache, buscarNoCelular, enviarConteudo, telefoneDe, baixarMidia, ficarOffline, cursor, novidadesDesde, esperarNovidade, lerArquivadasEm };
 }

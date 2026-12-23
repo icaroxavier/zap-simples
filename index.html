@@ -23,9 +23,17 @@
   .btn { background: var(--verde); color: #fff; padding: 7px 14px; border-radius: 18px; }
   .btn2 { color: var(--verde); padding: 4px 8px; }
   .erro { color: #b00020; font-size: 13px; }
-  #app { display: flex; height: 100vh; max-width: 1400px; margin: 0 auto; background: #fff; }
-  #lado { width: 360px; flex: none; display: flex; flex-direction: column; border-right: 1px solid var(--linha); }
-  #main { flex: 1; display: flex; flex-direction: column; min-width: 0; background: var(--fundo); }
+  #app { display: grid; grid-template: auto minmax(0, 1fr) / 360px minmax(0, 1fr); height: 100vh; max-width: 1400px; margin: 0 auto; background: #fff; }
+  #lado, #main { grid-row: 2; min-height: 0; }
+  #lado { display: flex; flex-direction: column; border-right: 1px solid var(--linha); }
+  #main { display: flex; flex-direction: column; min-width: 0; background: var(--fundo); }
+  /* Aviso de desconectado: ocupa a largura toda e a lista fica apagada, para ninguém confundir dado velho com novo */
+  #faixa { grid-column: 1 / -1; display: flex; align-items: center; justify-content: center; flex-wrap: wrap; gap: 4px 14px; padding: 12px 16px; background: #b00020; color: #fff; }
+  #faixa b { font-size: 17px; }
+  #faixa button { background: #fff; color: #b00020; font-weight: 600; padding: 7px 16px; border-radius: 18px; }
+  #faixa.leve { background: #ffd24d; color: var(--tx); }
+  #app.fora #lista { opacity: .5; }
+  #app.fora .l2 i { background: var(--cinza); }
   .topo { height: 52px; flex: none; display: flex; align-items: center; gap: 8px; padding: 0 12px; background: var(--barra); }
   .topo b { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   #busca { margin: 6px 10px; padding: 7px 12px; border: 0; border-radius: 8px; background: var(--barra); }
@@ -37,6 +45,8 @@
   .l1 i, .l2 i { font-style: normal; font-size: 12px; color: var(--cinza); }
   .l2 span { flex: 1; color: var(--cinza); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .l2 i { background: #25d366; color: #fff; border-radius: 9px; padding: 0 6px; }
+  .arq { display: block; width: 100%; text-align: left; padding: 10px 14px; color: var(--verde); font-weight: 500; border-bottom: 1px solid var(--linha); }
+  .arq:hover { background: var(--barra); }
   .sec { padding: 6px 14px; font-size: 12px; color: var(--verde); }
   #msgs { flex: 1; overflow-y: auto; padding: 10px 6%; display: flex; flex-direction: column; gap: 2px; }
   .dia { align-self: center; background: #fff; color: var(--cinza); font-size: 12px; padding: 3px 10px; border-radius: 7px; margin: 8px 0 4px; }
@@ -56,16 +66,32 @@
   #texto { flex: 1; resize: none; border: 0; border-radius: 8px; padding: 9px 12px; max-height: 120px; }
   #conf { width: 100%; background: #fff; border-radius: 8px; padding: 8px 10px; }
   #vazio { margin: auto; color: var(--cinza); }
-  #qr { margin: auto; }
+  /* Carregando: só aparece se passar de 150 ms, para não piscar */
+  .roda { display: flex; align-items: center; justify-content: center; gap: 8px; padding: 14px; color: var(--cinza); animation: aparecer .1s .15s both; }
+  .roda::before, .ocupado::before { content: ''; display: inline-block; flex: none; width: 16px; height: 16px; border: 2px solid currentColor; border-right-color: transparent; border-radius: 50%; animation: girar .8s linear infinite; }
+  .ocupado::before { width: 12px; height: 12px; margin-right: 6px; vertical-align: -1px; }
+  #inicio { padding-top: 30vh; }
+  #msgs > .roda { margin: auto; }
+  @keyframes girar { to { transform: rotate(360deg); } }
+  @keyframes aparecer { from { opacity: 0; } }
+  @media (prefers-reduced-motion: reduce) { .roda::before, .ocupado::before { animation-duration: 3s; } }
+  #telaQr { margin: auto; padding: 16px; text-align: center; }
+  #telaQr b { font-size: 18px; }
+  #telaQr img { display: block; margin: 14px auto 0; max-width: 100%; }
+  #verQr { display: none; }
   .voltar { display: none; font-size: 18px; }
   @media (max-width: 760px) {
-    #lado { width: 100%; border: 0; }
+    #app { grid-template-columns: minmax(0, 1fr); }
+    #lado { border: 0; }
+    #verQr { display: inline-block; }
     #app.aberto #lado, #app:not(.aberto) #main { display: none; }
     .voltar { display: inline; }
   }
 </style>
 </head>
 <body>
+
+<div id="inicio" class="roda" role="status">Carregando…</div>
 
 <form id="login" class="h" onsubmit="entrar(event)">
   <b id="loginTitulo">Zap Simples</b>
@@ -86,6 +112,7 @@
 </div>
 
 <div id="app" class="h">
+  <div id="faixa" class="h" role="alert"><b id="faixaTitulo"></b><span id="faixaTexto"></span><button id="verQr" class="h" onclick="alternarQr()"></button></div>
   <aside id="lado">
     <div class="topo"><b id="quem">Conversas</b><span id="estado" class="erro"></span><button class="btn2" onclick="painelConta()">Conta</button></div>
     <div id="conta" class="h"></div>
@@ -94,7 +121,11 @@
   </aside>
   <main id="main">
     <div id="vazio">Escolha uma conversa</div>
-    <img id="qr" class="h" width="260" alt="QR Code: escaneie em WhatsApp > Dispositivos conectados">
+    <div id="telaQr" class="h">
+      <b>Leia o QR para reconectar</b>
+      <div>No celular: WhatsApp &gt; Dispositivos conectados &gt; Conectar dispositivo</div>
+      <img id="qr" width="260" alt="QR Code">
+    </div>
     <div id="conversa" class="h" style="display:contents">
       <div class="topo">
         <button class="voltar" onclick="fecharConversa()" aria-label="Voltar">←</button>
@@ -133,11 +164,19 @@ async function api(path, opts = {}) {
   return data;
 }
 
+// Indicativos de carregamento: um bloco solto ou um botão que fica ocupado até soltar()
+const carregando = (texto) => { const e = el('div', { className: 'roda', textContent: texto }); e.setAttribute('role', 'status'); return e; };
+function ocupar(b, texto) {
+  const antes = b.textContent;
+  b.disabled = true; b.classList.add('ocupado'); b.textContent = texto;
+  return () => { b.disabled = false; b.classList.remove('ocupado'); b.textContent = antes; };
+}
+
 // ---------- Login e cadastro ----------
 let cadastrando = false, infoAuth = {};
 async function mostrarLogin() {
   volta++; // para o acompanhamento
-  $('login').classList.remove('h'); $('app').classList.add('h');
+  $('inicio').classList.add('h'); $('login').classList.remove('h'); $('app').classList.add('h');
   infoAuth = await fetch('/auth-info').then((r) => r.json()).catch(() => ({}));
   $('trocaModo').classList.toggle('h', !infoAuth.cadastro);
   atualizarModo();
@@ -155,13 +194,14 @@ function atualizarModo() {
 function trocarModo() { cadastrando = !cadastrando; atualizarModo(); }
 async function entrar(ev) {
   ev.preventDefault();
+  const soltar = ocupar($('btnLogin'), cadastrando ? 'Criando conta…' : 'Entrando…');
   try {
     const corpo = { user: $('user').value.trim(), pass: $('pass').value, codigo: $('codigo').value.trim(), convite: $('convite').value.trim() };
     const r = await api(cadastrando ? '/cadastro' : '/login', { method: 'POST', body: JSON.stringify(corpo) });
     $('loginErro').textContent = '';
     if (r.chaveApi) { mostrarChave(r.chaveApi); $('login').classList.add('h'); return; }
     iniciar();
-  } catch (e) { $('loginErro').textContent = e.message; }
+  } catch (e) { $('loginErro').textContent = e.message; } finally { soltar(); }
 }
 function mostrarChave(chave) { $('chaveTexto').textContent = chave; $('chaveNova').classList.remove('h'); }
 function fecharChave() { $('chaveTexto').textContent = ''; $('chaveNova').classList.add('h'); iniciar(); }
@@ -186,25 +226,58 @@ function painelConta() {
   box.classList.remove('h');
 }
 
-// ---------- Status: só aparece texto quando NÃO está conectado ----------
-let conectado = false;
+// ---------- Status: conectado não mostra nada; desconectado mostra uma faixa grande ----------
+let conectado = false, faixa = null; // faixa: null ou { titulo, texto, leve, qr }
+function mostrarFaixa(f) {
+  faixa = f;
+  $('faixa').classList.toggle('h', !f);
+  $('app').classList.toggle('fora', !!f && !f.conectado);
+  $('btnEnviar').disabled = !!f && !f.conectado;
+  document.title = f && !f.conectado ? '⚠ ' + f.titulo : 'Zap Simples';
+  if (!f) return;
+  // dado velho na tela: diz de quando é
+  const ts = Number($('lista').querySelector('.chat[data-ts]')?.dataset.ts);
+  const texto = f.texto + (!f.leve && ts ? ' Última mensagem salva: ' + diaDe(ts) + ' ' + hora(ts) + '.' : '');
+  $('faixa').classList.toggle('leve', !!f.leve);
+  $('faixaTitulo').classList.toggle('ocupado', !!f.leve); // leve = está tentando ou carregando
+  // só mexe se mudou, para o leitor de tela não repetir o aviso
+  if ($('faixaTitulo').textContent !== f.titulo) $('faixaTitulo').textContent = f.titulo;
+  if ($('faixaTexto').textContent !== texto) $('faixaTexto').textContent = texto;
+  $('verQr').classList.toggle('h', !f.qr);
+  $('verQr').textContent = $('app').classList.contains('aberto') && !aberta ? 'Ver conversas' : 'Ver QR';
+}
+const faixaDoEstado = (s, sincronizando) => s === 'conectado'
+  ? (sincronizando ? { titulo: 'Sincronizando conversas…', texto: 'O celular está enviando as conversas. A lista se atualiza sozinha.', leve: true, conectado: true } : null)
+  : s === 'aguardando_qr' ? { titulo: 'WhatsApp DESCONECTADO', texto: 'Mensagens novas não estão chegando. Leia o QR para reconectar.', qr: true }
+  : ['parado', 'iniciando', 'reconectando'].includes(s) ? { titulo: 'Conectando ao WhatsApp…', texto: 'As mensagens podem estar desatualizadas.', leve: true }
+  : { titulo: 'WhatsApp DESCONECTADO', texto: 'Mensagens novas não estão chegando (' + s + ').' };
+// no celular o QR fica na outra tela
+function alternarQr() {
+  const vendo = $('app').classList.contains('aberto') && !aberta;
+  if (aberta) fecharConversa();
+  $('app').classList.toggle('aberto', !vendo);
+  mostrarFaixa(faixa);
+}
 async function status() {
   try {
     const s = await api('/api/status');
-    $('login').classList.add('h'); $('app').classList.remove('h');
+    $('inicio').classList.add('h'); $('login').classList.add('h'); $('app').classList.remove('h');
     if (s.login) $('quem').textContent = s.login;
     conectado = s.state === 'conectado';
-    $('estado').textContent = conectado ? '' : s.state === 'aguardando_qr' ? 'leia o QR' : s.state === 'parado' || s.state === 'iniciando' ? 'conectando…' : s.state;
+    $('estado').textContent = '';
+    if (conectado && !aberta) $('app').classList.remove('aberto'); // estava vendo o QR no celular
+    mostrarFaixa(faixaDoEstado(s.state, s.sincronizando));
     somenteLeitura = !!s.somenteLeitura;
     $('comp').classList.toggle('h', somenteLeitura);
-    $('qr').classList.toggle('h', !s.qr || !!aberta);
+    $('telaQr').classList.toggle('h', !s.qr || !!aberta);
     if (s.qr) { $('qr').src = s.qr; $('vazio').classList.add('h'); } else if (!aberta) $('vazio').classList.remove('h');
     return true;
   } catch (e) { if (e.message !== 'login') $('estado').textContent = e.message; return false; }
 }
 
 // ---------- Lista de conversas ----------
-let listaOffset = 0, listaAssinatura = '';
+let listaOffset = 0, listaAssinatura = '', vendoArquivadas = false;
+function trocarArquivadas() { vendoArquivadas = !vendoArquivadas; $('lista').innerHTML = ''; $('lista').scrollTop = 0; listaAssinatura = ''; carregarLista(); }
 function itemChat(c, novo) {
   const um = c.ultimaMensagem;
   const b = el('button', { className: 'chat' + (aberta?.id === c.id ? ' on' : '') });
@@ -212,27 +285,32 @@ function itemChat(c, novo) {
   b.dataset.ts = um ? Date.parse(um.data) : 0;
   const prev = um ? (um.deMim ? 'Você: ' : '') + (um.previa ?? '') : (c.telefone || '');
   b.append(
-    el('div', { className: 'l1' }, el('b', { textContent: c.nome || c.telefone || '?' }), el('i', { textContent: quandoCurto(um?.data || c.ultimaConversa) })),
+    el('div', { className: 'l1' }, el('b', { textContent: c.nome || c.telefone || '?' }), el('i', { textContent: (c.arquivada && !vendoArquivadas ? 'Arquivada · ' : '') + quandoCurto(um?.data || c.ultimaConversa) })),
     el('div', { className: 'l2' }, el('span', { textContent: prev }), ...(c.naoLidas ? [el('i', { textContent: c.naoLidas })] : [])));
   b.onclick = () => abrir(novo || { id: c.id, nome: c.nome || c.telefone, grupo: c.grupo, telefone: c.telefone });
   return b;
 }
 async function carregarLista(mais = false) {
-  const q = $('busca').value.trim();
+  const q = $('busca').value.trim(), arq = vendoArquivadas;
   if (!mais) listaOffset = 0;
+  const L0 = $('lista'), botao = mais && L0.querySelector('.mais');
+  const soltar = botao ? ocupar(botao, 'Carregando…') : null;
+  if (!mais && (q || !L0.querySelector('.chat'))) { L0.querySelector('.roda')?.remove(); L0.prepend(carregando(q ? 'Buscando…' : 'Carregando conversas…')); }
   try {
     const [chats, contatos] = await Promise.all([
-      api(`/api/chats?q=${encodeURIComponent(q)}&limit=20&offset=${listaOffset}`),
+      api(`/api/chats?q=${encodeURIComponent(q)}&limit=20&offset=${listaOffset}${q ? '' : '&arquivadas=' + (arq ? 'sim' : 'nao')}`),
       q && !mais ? api(`/api/contacts?q=${encodeURIComponent(q)}&limit=5`) : null,
     ]);
-    if (q !== $('busca').value.trim()) return; // a busca mudou enquanto esta resposta vinha
+    if (q !== $('busca').value.trim() || arq !== vendoArquivadas) return; // a busca mudou enquanto esta resposta vinha
     cursor ??= chats.cursor;
     // só redesenha se algo mudou (não mexe na tela à toa)
-    const assin = JSON.stringify([q, chats.itens, contatos?.itens]);
+    const assin = JSON.stringify([q, arq, chats.arquivadas, chats.itens, contatos?.itens]);
     if (!mais && assin === listaAssinatura) return;
     if (!mais) { listaAssinatura = assin; $('lista').innerHTML = ''; }
     $('lista').querySelector('.mais')?.remove();
     const L = $('lista');
+    if (!mais && !q && arq) L.append(el('button', { className: 'arq', textContent: '← Arquivadas', onclick: trocarArquivadas }));
+    else if (!mais && !q && chats.arquivadas) L.append(el('button', { className: 'arq', textContent: `Arquivadas (${chats.arquivadas})`, onclick: trocarArquivadas }));
     const dig = q.replace(/\D/g, '');
     if (!mais && dig.length >= 10 && dig.length === q.replace(/[\s()+-]/g, '').length) {
       L.append(itemChat({ nome: 'Nova conversa: +' + dig }, { numero: dig, nome: '+' + dig }));
@@ -244,10 +322,12 @@ async function carregarLista(mais = false) {
       const outros = contatos.itens.filter((c) => !tels.has(c.telefone));
       if (outros.length) { L.append(el('div', { className: 'sec', textContent: 'Contatos' })); outros.forEach((c) => L.append(itemChat(c))); }
     }
-    if (!L.children.length) L.append(el('div', { className: 'sec', textContent: 'Nada encontrado' }));
+    if (!L.querySelector('.chat')) L.append(el('div', { className: 'sec', textContent: q ? 'Nada encontrado' : arq ? 'Nenhuma conversa arquivada' : 'Nenhuma conversa' }));
     listaOffset = chats.proximoOffset ?? listaOffset;
+    if (faixa) mostrarFaixa(faixa); // agora dá para dizer de quando são os dados
     if (chats.temMais) L.append(el('button', { className: 'chat mais btn2', textContent: 'Mais conversas', onclick: () => carregarLista(true) }));
-  } catch (e) { if (e.message !== 'login') $('estado').textContent = e.message; }
+  } catch (e) { if (e.message !== 'login') $('estado').textContent = e.message; soltar?.(); }
+  finally { if (q === $('busca').value.trim() && arq === vendoArquivadas) L0.querySelector('.roda')?.remove(); }
 }
 const naLista = (id) => $('lista').querySelector(`.chat[data-id="${CSS.escape(id)}"]`);
 // Uma conversa mudou: troca só a linha dela, já na posição certa
@@ -284,7 +364,7 @@ function abrir(c) {
   if (pronta) guardadas.delete(c.id);
   aberta = pronta || { ...c, offset: 0, ids: new Map() };
   $('app').classList.add('aberto');
-  $('vazio').classList.add('h'); $('qr').classList.add('h'); $('conversa').classList.remove('h');
+  $('vazio').classList.add('h'); $('telaQr').classList.add('h'); $('conversa').classList.remove('h');
   $('titulo').textContent = c.nome || '?';
   $('msgs').innerHTML = ''; $('perfil').classList.add('h'); $('perfil').innerHTML = '';
   $('btnPerfil').classList.toggle('h', !c.id);
@@ -293,6 +373,7 @@ function abrir(c) {
   document.querySelector(`.chat[data-id="${CSS.escape(c.id || '')}"]`)?.classList.add('on');
   if (pronta) {
     $('msgs').append(pronta.nos); $('msgs').scrollTop = pronta.rolagem;
+    pronta.soltarAntigas?.(); // saiu da conversa com o pedido de antigas no meio
     if (pronta.suja) { const s = pronta.suja; pronta.suja = null; atualizarConversa(s); }
   } else if (c.id) lerMsgs();
 }
@@ -344,11 +425,14 @@ async function atualizarConversa(tipo) {
 async function lerMsgs(antigas = false) {
   const c = aberta;
   const box = $('msgs');
+  const botao = antigas && box.querySelector('.maisAntigas');
+  if (botao) c.soltarAntigas = ocupar(botao, 'Buscando mais antigas…'); // pode levar 10 s: às vezes pergunta ao celular
+  else if (!c.offset) { box.querySelector('.roda')?.remove(); box.append(carregando('Carregando mensagens…')); }
   try {
     const r = await api(`/api/messages?id=${encodeURIComponent(c.id)}&limit=20&offset=${antigas ? c.offset : 0}`);
     if (c !== aberta) return;
     const novas = r.itens.filter((m) => !c.ids.has(m.id));
-    box.querySelector('#aviso')?.remove(); box.querySelector('.maisAntigas')?.remove();
+    box.querySelector('.roda')?.remove(); box.querySelector('#aviso')?.remove(); box.querySelector('.maisAntigas')?.remove(); c.soltarAntigas = null;
     // a página entra em cima
     const alturaAntes = box.scrollHeight;
     const frag = document.createDocumentFragment();
@@ -365,7 +449,12 @@ async function lerMsgs(antigas = false) {
     if (r.temMais) box.prepend(el('button', { className: 'btn2 maisAntigas', textContent: 'Mais antigas', style: 'align-self:center', onclick: () => lerMsgs(true) }));
     const av = r.aviso || (r.historico === 'completo' ? 'Início da conversa' : !box.querySelector('.m') ? 'Sem mensagens' : '');
     if (av) box.prepend(el('div', { id: 'aviso', textContent: av }));
-  } catch (e) { if (e.message !== 'login') box.append(el('div', { id: 'aviso', textContent: e.message })); }
+  } catch (e) {
+    c.soltarAntigas?.(); c.soltarAntigas = null;
+    if (e.message === 'login' || c !== aberta) return;
+    box.querySelector('.roda')?.remove(); box.querySelector('#aviso')?.remove();
+    box[antigas ? 'prepend' : 'append'](el('div', { id: 'aviso', textContent: 'Não deu para carregar: ' + e.message }));
+  }
 }
 
 const ROTULO_CURTO = { image: 'imagem', video: 'vídeo', audio: 'áudio', ptt: 'áudio', document: 'documento', sticker: 'figurinha' };
@@ -403,7 +492,7 @@ function midia(m) {
   const extra = m.midia.nomeArquivo || (m.midia.duracaoSeg ? m.midia.duracaoSeg + 's' : '');
   const b = el('button', { className: 'btn2', textContent: `[${tipo}${extra ? ' ' + extra : ''}]` });
   b.onclick = async () => {
-    b.disabled = true; b.textContent = '…';
+    ocupar(b, `Baixando ${tipo}…`);
     try {
       const r = await fetch(m.midia.url);
       if (!r.ok) throw new Error((await r.json().catch(() => ({}))).erro || 'HTTP ' + r.status);
@@ -458,7 +547,7 @@ async function revisar() {
 async function confirmar(acao) {
   if (somenteLeitura) return;
   const conf = $('conf');
-  conf.classList.remove('h'); conf.textContent = '…';
+  conf.classList.remove('h'); conf.replaceChildren(el('span', { className: 'ocupado', textContent: 'Conferindo destinatário…' }));
   try {
     const qs = aberta.id ? 'id=' + encodeURIComponent(aberta.id) : 'numero=' + encodeURIComponent(aberta.numero);
     const d = await api('/api/recipient?' + qs);
@@ -474,7 +563,7 @@ async function enviar() {
   const p = pendente; if (!p) return;
   pendente = null;
   const conf = $('conf');
-  conf.textContent = '…';
+  conf.replaceChildren(el('span', { className: 'ocupado', textContent: 'Enviando…' }));
   try {
     if (p.menu) await api('/api/interact', { method: 'POST', body: JSON.stringify(p.menu) });
     else { await api('/api/send', { method: 'POST', body: JSON.stringify({ id: p.destino, texto: p.texto }) }); $('texto').value = ''; }
@@ -494,7 +583,7 @@ $('texto').oninput = (e) => { e.target.style.height = 'auto'; e.target.style.hei
 async function perfil() {
   const box = $('perfil');
   if (!box.classList.contains('h')) { box.classList.add('h'); return; }
-  box.classList.remove('h'); box.textContent = '…';
+  box.classList.remove('h'); box.replaceChildren(carregando('Carregando dados do contato…'));
   try {
     const r = await api('/api/contact?id=' + encodeURIComponent(aberta.id));
     const L = [];
@@ -526,10 +615,14 @@ async function perfil() {
 // Uma chamada fica esperando no servidor (até 25 s) e volta na hora em que algo acontece.
 let cursor = null, volta = 0;
 function aplicar(conversas) {
-  if (!$('busca').value.trim()) [...conversas].reverse().forEach(posicionar);
+  if (!$('busca').value.trim()) {
+    // arquivou ou desarquivou: muda de lista e de contagem, então relê
+    if (conversas.some((n) => n.mudancas.includes('arquivo'))) carregarLista();
+    else [...conversas].reverse().filter((n) => n.arquivada === vendoArquivadas).forEach(posicionar);
+  }
   let agora = null;
   for (const n of conversas) {
-    if (!n.mudancas.length) continue; // só nome ou não lidas
+    if (!n.mudancas.includes('mensagem') && !n.mudancas.includes('edicao')) continue; // só nome, não lidas ou arquivo
     const tipo = n.mudancas.includes('edicao') ? 'edicao' : 'mensagem';
     // a mesma pessoa pode ter dois ids (telefone e LID): compara também o telefone
     const mesma = (c) => c && (c.id === n.id || (n.telefone && c.telefone === n.telefone));
@@ -542,6 +635,7 @@ async function acompanhar() {
   const eu = ++volta;
   let falhas = 0;
   cursor = null;
+  if ($('app').classList.contains('h')) { $('login').classList.add('h'); $('inicio').classList.remove('h'); }
   while (eu === volta) {
     // aba escondida: não pede nada; ao voltar, recebe de uma vez o que perdeu
     if (document.hidden && cursor) { await new Promise((ok) => document.addEventListener('visibilitychange', ok, { once: true })); continue; }
@@ -561,7 +655,7 @@ async function acompanhar() {
       const r = await api(`/api/novidades?desde=${encodeURIComponent(cursor)}&espera=${falhas ? 0 : 25}`);
       if (eu !== volta) return;
       cursor = r.cursor;
-      if (falhas || !r.atualizado || !conectado) await status(); // caiu, voltou ou QR novo
+      if (falhas || !r.atualizado || !conectado || !!r.sincronizando !== !!faixa?.conectado) await status(); // caiu, voltou, QR novo ou sincronizando
       falhas = 0;
       if (r.recarregar) {
         for (const c of guardadas.values()) c.suja = 'edicao';
@@ -569,7 +663,8 @@ async function acompanhar() {
       } else if (r.conversas) await aplicar(r.conversas);
     } catch (e) {
       if (e.message === 'login' || eu !== volta) return;
-      $('estado').textContent = e.message;
+      $('inicio').textContent = 'Sem conexão com o servidor. Tentando de novo…'; // só visível se a tela ainda nem abriu
+      mostrarFaixa({ titulo: 'Sem conexão com o servidor', texto: 'Tentando de novo…', leve: true });
       await new Promise((ok) => setTimeout(ok, Math.min(30_000, 2_000 * 2 ** falhas++)));
     }
   }

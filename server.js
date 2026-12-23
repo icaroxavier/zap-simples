@@ -39,7 +39,7 @@ for (const metodo of ['log', 'info', 'warn']) {
   };
 }
 
-contas.prepararBanco().then(conectarTodas).catch((e) => console.error('falha ao iniciar:', e));
+contas.prepararBanco().then(contas.atualizarSchemas).then(conectarTodas).catch((e) => console.error('falha ao iniciar:', e));
 
 // ---------- Contas, login e chave de API ----------
 // Login por usuário e senha (cookie) ou pela chave de API de cada conta (header x-api-key).
@@ -187,7 +187,7 @@ app.get('/', (req, res) => res.sendFile('index.html', { root: import.meta.dirnam
 // ---------- API (usada pela página e pela outra IA) ----------
 app.get('/api/status', auth, (req, res) => {
   req.conta.garantir(); // conta nova ou QR expirado: começa a conectar para gerar o QR
-  res.json({ state: wa.state, qr: wa.qr, somenteLeitura: SOMENTE_LEITURA, login: req.conta.login });
+  res.json({ state: wa.state, qr: wa.qr, somenteLeitura: SOMENTE_LEITURA, login: req.conta.login, ...(wa.sincronizando && { sincronizando: true }) });
 });
 
 const pag = (req, padrao, max) => ({
@@ -202,7 +202,7 @@ const resposta = (itens, total, { limit, offset }) => {
 };
 
 // a mensagem completa (last_raw) é grande e só serve quando falta a prévia
-const COLUNAS_CONVERSA = `jid, is_group, unread, last_ts, last_preview, last_type, last_from_me, phone, display_name,
+const COLUNAS_CONVERSA = `jid, is_group, unread, last_ts, last_preview, last_type, last_from_me, phone, display_name, archived,
   case when last_preview is null then last_raw end as last_raw`;
 // Linha do banco -> conversa da API. Completa o que faltar: telefone de @lid ainda sem mapeamento e prévia
 async function conversaDaApi(c) {
@@ -219,6 +219,7 @@ async function conversaDaApi(c) {
     nome: c.display_name || tel(c.phone),
     telefone: c.is_group ? null : tel(c.phone),
     grupo: c.is_group,
+    arquivada: c.archived,
     naoLidas: c.unread,
     ultimaMensagem: c.last_ts ? {
       data: iso(c.last_ts), deMim: c.last_from_me, tipo: c.last_type, previa: c.last_preview,
@@ -227,26 +228,30 @@ async function conversaDaApi(c) {
 }
 
 // Conversas, da mais recente para a mais antiga. ?q= filtra por nome ou número.
+// ?arquivadas=nao|sim|todas  sem isso: a lista vem sem as arquivadas (como no WhatsApp) e a busca procura em todas
 // `cursor`: ponto de partida para /api/novidades (lido antes da consulta, para não perder nada no meio)
 app.get('/api/chats', auth, async (req, res) => {
   const p = pag(req, 10, 50);
   const texto = (req.query.q || '').trim();
   const dig = texto.replace(/\D/g, '');
   const cursor = req.conta.cursor(), atualizado = wa.state === 'conectado';
+  const pedido = String(req.query.arquivadas || (texto ? 'todas' : 'nao'));
+  if (!['nao', 'sim', 'todas'].includes(pedido)) return res.status(400).json({ erro: 'arquivadas: use nao, sim ou todas' });
+  const quais = pedido === 'todas' ? [true, false] : [pedido === 'sim'];
   // sem busca: escolhe a página pelo índice e só resolve nome e telefone dessas conversas
   const [r, t] = texto
     ? [await q(
       `select ${COLUNAS_CONVERSA}, count(*) over() as total from zap.chat_view
-       where display_name ilike '%' || $1 || '%' or ($2 <> '' and phone like '%' || $2 || '%')
-       order by last_ts desc nulls last limit $3 offset $4`, [texto, dig, p.limit, p.offset])]
+       where (display_name ilike '%' || $1 || '%' or ($2 <> '' and phone like '%' || $2 || '%')) and archived = any($5)
+       order by last_ts desc nulls last limit $3 offset $4`, [texto, dig, p.limit, p.offset, quais])]
     : await Promise.all([
       q(`select ${COLUNAS_CONVERSA} from zap.chat_view
-         where jid = any(array(select c.jid from zap.chats c order by c.last_ts desc nulls last limit $1 offset $2))
-         order by last_ts desc nulls last`, [p.limit, p.offset]),
-      q('select count(*) as total from zap.chats'),
+         where jid = any(array(select c.jid from zap.chats c where c.archived = any($3) order by c.last_ts desc nulls last limit $1 offset $2))
+         order by last_ts desc nulls last`, [p.limit, p.offset, quais]),
+      q('select count(*) filter (where archived = any($1)) as total, count(*) filter (where archived)::int as arquivadas from zap.chats', [quais]),
     ]);
   const total = Number((t || r).rows[0]?.total || 0);
-  res.json({ ...resposta(await Promise.all(r.rows.map(conversaDaApi)), total, p), atualizado, cursor });
+  res.json({ ...resposta(await Promise.all(r.rows.map(conversaDaApi)), total, p), ...(t && { arquivadas: t.rows[0].arquivadas }), atualizado, cursor });
 });
 
 // Só o que mudou desde `desde` (cursor de /api/chats ou da chamada anterior). Nada mudou = não toca no banco.
@@ -258,7 +263,7 @@ app.get('/api/novidades', auth, async (req, res) => {
   const espera = Math.min(Math.max(Number(req.query.espera) || 0, 0), 25);
   if (desde && espera) await conta.esperarNovidade(desde, espera * 1000, res);
   if (res.destroyed) return; // o cliente desistiu
-  const base = { atualizado: wa.state === 'conectado', cursor: conta.cursor() };
+  const base = { atualizado: wa.state === 'conectado', ...(wa.sincronizando && { sincronizando: true }), cursor: conta.cursor() };
   if (!desde) return res.json({ mudou: false, ...base });
   const lista = conta.novidadesDesde(desde);
   if (!lista || lista.length > MAX_NOVIDADES) return res.json({ mudou: true, recarregar: true, ...base });

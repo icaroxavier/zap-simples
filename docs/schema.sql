@@ -7,6 +7,7 @@ create schema if not exists zap;
 -- Sessão do WhatsApp (credenciais e chaves do Baileys) e controles internos:
 --   'creds', chaves '<tipo>-<id>'       -> sessão (pg-auth-state.js)
 --   'instancia-ativa'                    -> qual instância é a dona da sessão {eu, batida} (wa.js)
+--   'arquivadas-lidas'                   -> já releu do WhatsApp quais conversas estão arquivadas (wa.js)
 --   'inicio:<jids>'                      -> conversa cujo início o celular já confirmou (server.js)
 create table if not exists zap.auth (
   id    text primary key,
@@ -26,7 +27,8 @@ create table if not exists zap.chats (
   updated_at   timestamptz not null default now(),
   cached       boolean not null default false, -- true depois que alguém abriu a conversa: passa a guardar as mensagens
   last_key     text,
-  last_raw     text
+  last_raw     text,
+  archived     boolean not null default false -- arquivada no WhatsApp
 );
 create index if not exists chats_last_ts_idx on zap.chats (last_ts desc nulls last);
 
@@ -84,7 +86,8 @@ select ch.jid, ch.name, ch.is_group, ch.unread, ch.last_ts, ch.last_preview, ch.
        coalesce(ch.name, ct.name, ct.notify, ct.verified_name,
                 case when not ch.is_group and ch.last_raw is not null
                       and not coalesce(((ch.last_raw::json -> 'key') ->> 'fromMe')::boolean, false)
-                     then ch.last_raw::json ->> 'pushName' end) as display_name
+                     then ch.last_raw::json ->> 'pushName' end) as display_name,
+       ch.archived
 from zap.chats ch
 left join zap.lid_map lm on lm.lid = ch.jid
 left join lateral (

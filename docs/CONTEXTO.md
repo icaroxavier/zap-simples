@@ -83,6 +83,10 @@ Variáveis de ambiente: `APP_USER`, `APP_PASS`, `API_KEY`, `DATABASE_URL`, `PORT
     - Escolhemos long polling em vez de WebSocket/SSE: a mesma chamada serve para a tela e para a outra IA. Toda gravação que muda uma conversa precisa chamar `marcar()` **depois** de gravar.
     - Mensagens atrasadas contam como `edicao`, porque entram no meio da conversa e o `depois=` não as traria.
     - A lista escolhe a página pelo índice antes de resolver nomes, e a conta do cookie fica 60 s em cache.
+15. **22/12**: tela mais clara e arquivadas separadas.
+    - Desconectado mostra uma faixa grande, apaga a lista e desliga o envio. Depois de ler o QR, `sincronizando` avisa enquanto o celular manda o histórico inicial (levou 20 s no teste real).
+    - `chats.archived`: o WhatsApp guarda as arquivadas no registro `regular_low` e só manda diferenças. Por isso `lerArquivadasEm()` relê esse registro do começo uma vez por vínculo (marca `arquivadas-lidas` em `zap.auth`).
+    - A lista vem sem as arquivadas (`?arquivadas=sim|todas` muda isso); a busca procura em todas e a novidade traz `arquivada`.
 
 ## Como as coisas funcionam (detalhes que não estão no README)
 

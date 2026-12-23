@@ -69,6 +69,7 @@ Mande o header `x-api-key: <sua chave>` em todas as chamadas. Cada conta tem a s
 | Status / QR | `GET /api/status` (inclui `somenteLeitura` e `login`) |
 | Minha conta | `GET /api/conta`, `POST /api/conta/nova-chave`, `POST /api/conta/excluir` com `{"pass":"..."}` |
 | Conversas (mais recentes primeiro) | `GET /api/chats?q=nome&limit=10&offset=0` |
+| Só as arquivadas | `GET /api/chats?arquivadas=sim` (a lista normal vem sem elas; `todas` junta) |
 | **Teve novidade?** | `GET /api/novidades?desde=<cursor>&espera=25` |
 | Só as mensagens novas | `GET /api/messages?id=...&depois=<id da última que você tem>` |
 | Buscar contatos (quem conversou por último primeiro) | `GET /api/contacts?q=joao&limit=10&offset=0` |
@@ -83,9 +84,11 @@ Mande o header `x-api-key: <sua chave>` em todas as chamadas. Cada conta tem a s
 1. `GET /api/chats?limit=20` uma vez. Guarde o `cursor`.
 2. `GET /api/novidades?desde=<cursor>&espera=25`. A resposta fica segurada até algo mudar (ou até 25 s). Sem `espera`, responde na hora. Sempre guarde o `cursor` que veio.
    - Nada novo: `{"mudou":false,"atualizado":true,"cursor":"..."}` (não consulta o banco).
-   - Algo novo: `conversas` traz só as que mudaram, já com prévia, horário e não lidas. `mudancas` diz o que houve: `mensagem` (chegou ou foi enviada), `edicao` (editada, apagada ou chegou atrasada) ou vazio (só nome ou não lidas).
+   - Algo novo: `conversas` traz só as que mudaram, já com prévia, horário e não lidas. `mudancas` diz o que houve: `mensagem` (chegou ou foi enviada), `edicao` (editada, apagada ou chegou atrasada), `arquivo` (arquivou ou desarquivou) ou vazio (só nome ou não lidas).
    - `recarregar: true`: o servidor reiniciou ou mudou coisa demais (mais de 50 conversas). Volte ao passo 1.
 3. Precisa do texto? `GET /api/messages?id=...&depois=<id>` traz só as posteriores, da mais antiga para a mais nova; com `temMais`, repita com o id da última. Pode repetir mensagens do mesmo segundo: ignore pelo `id`. Se veio `edicao`, leia de novo sem `depois`.
+
+`sincronizando: true` aparece logo depois de ler o QR, enquanto o celular manda as conversas: a lista ainda está incompleta.
 
 `atualizado: false` significa WhatsApp desconectado: "nada novo" não quer dizer que ninguém escreveu.
 
