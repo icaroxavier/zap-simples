@@ -262,18 +262,25 @@ async function salvarArquivada(id, arquivada) {
 }
 // O WhatsApp só manda o que mudou desde a última vez. Quem já estava conectado antes de guardarmos as arquivadas
 // precisa reler o registro do começo ('regular_low', onde elas ficam). Uma vez por vínculo.
-const LIDAS = 'arquivadas-lidas';
-let timerArquivadas;
+const LIDAS = 'arquivadas-lidas', LEITURA = '2'; // aumente LEITURA para todas as contas relerem
+let timerArquivadas, relendo = false;
 function lerArquivadasEm(ms) {
   clearTimeout(timerArquivadas);
   timerArquivadas = setTimeout(async () => {
     const sock = wa.sock;
     if (!sock || wa.state !== 'conectado') return;
     try {
-      if ((await q('select 1 from zap.auth where id = $1', [LIDAS])).rows.length) return;
+      if ((await q('select 1 from zap.auth where id = $1 and value = $2', [LIDAS, LEITURA])).rows.length) return;
       await sock.authState.keys.set({ 'app-state-sync-version': { regular_low: null } });
-      await sock.resyncAppState(['regular_low'], true);
-      await q('insert into zap.auth (id, value) values ($1, $2) on conflict (id) do nothing', [LIDAS, '1']);
+      // false = não é a sincronização inicial: nela o Baileys segura cada marcação até a conversa vir no histórico,
+      // que já passou, e ela nunca chegaria aqui.
+      // O registro também traz "lida" de meses atrás: `relendo` ignora isso, para não zerar as não lidas de hoje.
+      relendo = true;
+      try {
+        await sock.resyncAppState(['regular_low'], false);
+        sock.ev.flush(); // entrega os eventos agora, ainda com `relendo` ligado
+      } finally { relendo = false; }
+      await q('insert into zap.auth (id, value) values ($1, $2) on conflict (id) do update set value = excluded.value', [LIDAS, LEITURA]);
       await enfileirar('arquivadas', async () => {
         const n = await q('select count(*)::int as n from zap.chats where archived');
         console.log(`[${login}]`, `arquivadas lidas do WhatsApp: ${n.rows[0].n}`);
@@ -628,8 +635,9 @@ async function conectar() {
   sock.ev.on('contacts.upsert', (c) => enfileirar('contatos', () => salvarContatos(c)));
   sock.ev.on('contacts.update', (c) => enfileirar('contatos', () => salvarContatos(c)));
   sock.ev.on('chats.upsert', (c) => enfileirar('conversas', () => salvarChats(c, { absoluto: true })));
-  sock.ev.on('chats.update', (ups) => enfileirar('conversas', async () => {
+  sock.ev.on('chats.update', (ups) => { const antigas = relendo; return enfileirar('conversas', async () => {
     for (const u of ups) {
+      if (antigas) delete u.unreadCount;
       if (!u.id || ignorarChat(u.id)) continue;
       const jid = jidNormalizedUser(u.id);
       if (u.unreadCount === 0) await q('update zap.chats set unread = 0 where jid = $1', [jid]); // lida no celular
@@ -637,7 +645,7 @@ async function conectar() {
       if (u.unreadCount === 0 || u.name) marcar(jid);
       if (typeof u.archived === 'boolean') await salvarArquivada(jid, u.archived);
     }
-  }));
+  }); });
   sock.ev.on('groups.update', (gs) => enfileirar('grupos', async () => {
     for (const g of gs) if (g.id && g.subject) {
       await q('update zap.chats set name = $2 where jid = $1', [jidNormalizedUser(g.id), g.subject]);
