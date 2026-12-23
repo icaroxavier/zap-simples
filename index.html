@@ -136,6 +136,7 @@ async function api(path, opts = {}) {
 // ---------- Login e cadastro ----------
 let cadastrando = false, infoAuth = {};
 async function mostrarLogin() {
+  volta++; // para o acompanhamento
   $('login').classList.remove('h'); $('app').classList.add('h');
   infoAuth = await fetch('/auth-info').then((r) => r.json()).catch(() => ({}));
   $('trocaModo').classList.toggle('h', !infoAuth.cadastro);
@@ -208,11 +209,12 @@ function itemChat(c, novo) {
   const um = c.ultimaMensagem;
   const b = el('button', { className: 'chat' + (aberta?.id === c.id ? ' on' : '') });
   b.dataset.id = c.id;
+  b.dataset.ts = um ? Date.parse(um.data) : 0;
   const prev = um ? (um.deMim ? 'Você: ' : '') + (um.previa ?? '') : (c.telefone || '');
   b.append(
     el('div', { className: 'l1' }, el('b', { textContent: c.nome || c.telefone || '?' }), el('i', { textContent: quandoCurto(um?.data || c.ultimaConversa) })),
     el('div', { className: 'l2' }, el('span', { textContent: prev }), ...(c.naoLidas ? [el('i', { textContent: c.naoLidas })] : [])));
-  b.onclick = () => abrir(novo || { id: c.id, nome: c.nome || c.telefone, grupo: c.grupo });
+  b.onclick = () => abrir(novo || { id: c.id, nome: c.nome || c.telefone, grupo: c.grupo, telefone: c.telefone });
   return b;
 }
 async function carregarLista(mais = false) {
@@ -223,7 +225,9 @@ async function carregarLista(mais = false) {
       api(`/api/chats?q=${encodeURIComponent(q)}&limit=20&offset=${listaOffset}`),
       q && !mais ? api(`/api/contacts?q=${encodeURIComponent(q)}&limit=5`) : null,
     ]);
-    // atualização automática: só redesenha se algo mudou (não mexe na tela à toa)
+    if (q !== $('busca').value.trim()) return; // a busca mudou enquanto esta resposta vinha
+    cursor ??= chats.cursor;
+    // só redesenha se algo mudou (não mexe na tela à toa)
     const assin = JSON.stringify([q, chats.itens, contatos?.itens]);
     if (!mais && assin === listaAssinatura) return;
     if (!mais) { listaAssinatura = assin; $('lista').innerHTML = ''; }
@@ -233,7 +237,8 @@ async function carregarLista(mais = false) {
     if (!mais && dig.length >= 10 && dig.length === q.replace(/[\s()+-]/g, '').length) {
       L.append(itemChat({ nome: 'Nova conversa: +' + dig }, { numero: dig, nome: '+' + dig }));
     }
-    chats.itens.forEach((c) => L.append(itemChat(c)));
+    // conversas que subiram para o topo empurram as páginas: pula as que já estão na lista
+    chats.itens.filter((c) => !mais || !naLista(c.id)).forEach((c) => L.append(itemChat(c)));
     if (contatos?.itens.length) {
       const tels = new Set(chats.itens.map((c) => c.telefone).filter(Boolean));
       const outros = contatos.itens.filter((c) => !tels.has(c.telefone));
@@ -244,13 +249,40 @@ async function carregarLista(mais = false) {
     if (chats.temMais) L.append(el('button', { className: 'chat mais btn2', textContent: 'Mais conversas', onclick: () => carregarLista(true) }));
   } catch (e) { if (e.message !== 'login') $('estado').textContent = e.message; }
 }
+const naLista = (id) => $('lista').querySelector(`.chat[data-id="${CSS.escape(id)}"]`);
+// Uma conversa mudou: troca só a linha dela, já na posição certa
+function posicionar(c) {
+  const L = $('lista'), velho = naLista(c.id), novo = itemChat(c), foco = velho && document.activeElement === velho;
+  const depoisDela = [...L.querySelectorAll('.chat[data-ts]')].find((x) => x !== velho && Number(x.dataset.ts) < Number(novo.dataset.ts));
+  const botaoMais = L.querySelector('.mais');
+  if (!depoisDela && !velho && botaoMais) return; // é mais antiga que as carregadas: aparece em "Mais conversas"
+  velho?.remove();
+  L.querySelector('.sec')?.remove(); // "Nada encontrado"
+  L.insertBefore(novo, depoisDela || botaoMais);
+  if (foco) novo.focus();
+  listaAssinatura = '';
+}
 let tBusca;
 $('busca').oninput = () => { clearTimeout(tBusca); tBusca = setTimeout(() => carregarLista(), 300); };
 
 // ---------- Conversa aberta ----------
-let aberta = null; // { id?, numero?, nome, grupo, offset, ids:Set, ultimoAutor, ultimoDia, primeiroDia }
+let aberta = null; // { id?, numero?, nome, grupo, telefone, offset, ids:Map(id -> {no, marca}), ultimoId, ultimaData, ultimoAutor, ultimoDia, primeiroDia }
+// Últimas conversas abertas ficam prontas na memória: voltar a uma delas é instantâneo e, se nada mudou, sem request
+const guardadas = new Map(); // id -> conversa (com .nos e .suja)
+const MAX_GUARDADAS = 10;
+function guardarAberta() {
+  const c = aberta, box = $('msgs');
+  if (!c?.id || !c.offset) return;
+  c.rolagem = box.scrollTop;
+  c.nos = document.createDocumentFragment(); c.nos.append(...box.childNodes);
+  guardadas.delete(c.id); guardadas.set(c.id, c);
+  if (guardadas.size > MAX_GUARDADAS) guardadas.delete(guardadas.keys().next().value);
+}
 function abrir(c) {
-  aberta = { ...c, offset: 0, ids: new Set() };
+  guardarAberta();
+  const pronta = c.id && guardadas.get(c.id);
+  if (pronta) guardadas.delete(c.id);
+  aberta = pronta || { ...c, offset: 0, ids: new Map() };
   $('app').classList.add('aberto');
   $('vazio').classList.add('h'); $('qr').classList.add('h'); $('conversa').classList.remove('h');
   $('titulo').textContent = c.nome || '?';
@@ -259,11 +291,56 @@ function abrir(c) {
   $('conf').classList.add('h'); $('texto').value = '';
   document.querySelectorAll('.chat.on').forEach((x) => x.classList.remove('on'));
   document.querySelector(`.chat[data-id="${CSS.escape(c.id || '')}"]`)?.classList.add('on');
-  if (c.id) lerMsgs();
+  if (pronta) {
+    $('msgs').append(pronta.nos); $('msgs').scrollTop = pronta.rolagem;
+    if (pronta.suja) { const s = pronta.suja; pronta.suja = null; atualizarConversa(s); }
+  } else if (c.id) lerMsgs();
 }
-function fecharConversa() { aberta = null; $('app').classList.remove('aberto'); $('conversa').classList.add('h'); status(); }
+function fecharConversa() { guardarAberta(); aberta = null; $('app').classList.remove('aberto'); $('conversa').classList.add('h'); status(); }
 
-// Mensagens: a primeira página e "Mais antigas" usam offset; a atualização automática traz só as novas
+// põe na tela as mensagens novas, no fim
+function acrescentar(c, itens) {
+  const box = $('msgs'), novas = itens.filter((m) => !c.ids.has(m.id));
+  if (!novas.length) return 0;
+  const noFim = box.scrollHeight - box.scrollTop - box.clientHeight < 80;
+  novas.forEach((m) => { const x = desenhar(m, c.ultimoAutor, c.ultimoDia); c.ultimoAutor = x.autor; c.ultimoDia = x.dia; c.ids.set(m.id, x); box.append(...x.nos); });
+  c.offset += novas.length;
+  c.ultimoId = novas.at(-1).id; c.ultimaData = novas.at(-1).data;
+  if (noFim) box.scrollTop = box.scrollHeight;
+  return novas.length;
+}
+// A conversa aberta mudou. 'mensagem': pede só as que vieram depois da última. 'edicao': também confere a última página
+async function atualizarConversa(tipo) {
+  const c = aberta;
+  if (!c?.id) return;
+  if (!c.offset || !c.ultimoId) return lerMsgs();
+  const url = `/api/messages?id=${encodeURIComponent(c.id)}`;
+  try {
+    for (let r, n = 1; n && (!r || r.temMais);) {
+      r = await api(`${url}&limit=50&depois=${encodeURIComponent(c.ultimoId)}`);
+      if (c !== aberta) { c.suja = tipo; return; }
+      n = acrescentar(c, r.itens);
+    }
+    if (tipo !== 'edicao') return;
+    const r = await api(`${url}&limit=20`);
+    if (c !== aberta) { c.suja = tipo; return; }
+    // chegou uma atrasada, no meio da conversa: redesenha do zero
+    if (r.itens.some((m) => !c.ids.has(m.id) && m.data < c.ultimaData)) {
+      Object.assign(c, { offset: 0, ids: new Map(), ultimoId: null, primeiroDia: null });
+      $('msgs').innerHTML = '';
+      return lerMsgs();
+    }
+    for (const m of r.itens) {
+      const x = c.ids.get(m.id);
+      if (!x) { acrescentar(c, [m]); continue; }
+      if (x.marca === marcaDe(m)) continue;
+      const velho = x.nos.at(-1), novo = desenhar(m, velho.querySelector('u') ? null : x.autor, x.dia);
+      velho.replaceWith(novo.nos.at(-1)); c.ids.set(m.id, novo);
+    }
+  } catch (e) { if (e.message !== 'login') { c.suja = tipo; $('estado').textContent = e.message; } }
+}
+
+// Mensagens: a primeira página e "Mais antigas"
 async function lerMsgs(antigas = false) {
   const c = aberta;
   const box = $('msgs');
@@ -271,39 +348,28 @@ async function lerMsgs(antigas = false) {
     const r = await api(`/api/messages?id=${encodeURIComponent(c.id)}&limit=20&offset=${antigas ? c.offset : 0}`);
     if (c !== aberta) return;
     const novas = r.itens.filter((m) => !c.ids.has(m.id));
-    novas.forEach((m) => c.ids.add(m.id));
-    const paginaCheia = antigas || !c.offset;
-    if (paginaCheia) { box.querySelector('#aviso')?.remove(); box.querySelector('.maisAntigas')?.remove(); }
-    if (paginaCheia) {
-      // página inteira (primeira ou mais antiga): entra em cima
-      const alturaAntes = box.scrollHeight;
-      const frag = document.createDocumentFragment();
-      let autor = null, dia = null;
-      novas.forEach((m) => { const x = desenhar(m, autor, dia); autor = x.autor; dia = x.dia; frag.append(...x.nos); });
-      // remove o separador de dia repetido na emenda
-      if (dia && dia === c.primeiroDia) box.querySelector('.dia')?.remove();
-      if (!c.offset) { c.ultimoAutor = autor; c.ultimoDia = dia; }
-      c.primeiroDia = novas.length ? diaDe(novas[0].data) : c.primeiroDia;
-      box.prepend(frag);
-      c.offset = r.proximoOffset ?? c.offset + r.itens.length;
-      if (antigas) box.scrollTop = box.scrollHeight - alturaAntes; else box.scrollTop = box.scrollHeight;
-    } else if (novas.length) {
-      // atualização: novas no fim
-      const noFim = box.scrollHeight - box.scrollTop - box.clientHeight < 80;
-      novas.forEach((m) => { const x = desenhar(m, c.ultimoAutor, c.ultimoDia); c.ultimoAutor = x.autor; c.ultimoDia = x.dia; box.append(...x.nos); });
-      c.offset += novas.length;
-      if (noFim) box.scrollTop = box.scrollHeight;
-    }
-    if (paginaCheia) {
-      // topo da conversa: botão para buscar mais antigas, ou aviso de início/problema
-      if (r.temMais) box.prepend(el('button', { className: 'btn2 maisAntigas', textContent: 'Mais antigas', style: 'align-self:center', onclick: () => lerMsgs(true) }));
-      const av = r.aviso || (r.historico === 'completo' ? 'Início da conversa' : !box.querySelector('.m') ? 'Sem mensagens' : '');
-      if (av) box.prepend(el('div', { id: 'aviso', textContent: av }));
-    }
+    box.querySelector('#aviso')?.remove(); box.querySelector('.maisAntigas')?.remove();
+    // a página entra em cima
+    const alturaAntes = box.scrollHeight;
+    const frag = document.createDocumentFragment();
+    let autor = null, dia = null;
+    novas.forEach((m) => { const x = desenhar(m, autor, dia); autor = x.autor; dia = x.dia; c.ids.set(m.id, x); frag.append(...x.nos); });
+    // remove o separador de dia repetido na emenda
+    if (dia && dia === c.primeiroDia) box.querySelector('.dia')?.remove();
+    if (!c.offset && novas.length) { c.ultimoAutor = autor; c.ultimoDia = dia; c.ultimoId = novas.at(-1).id; c.ultimaData = novas.at(-1).data; }
+    c.primeiroDia = novas.length ? diaDe(novas[0].data) : c.primeiroDia;
+    box.prepend(frag);
+    c.offset = r.proximoOffset ?? c.offset + r.itens.length;
+    if (antigas) box.scrollTop = box.scrollHeight - alturaAntes; else box.scrollTop = box.scrollHeight;
+    // topo da conversa: botão para buscar mais antigas, ou aviso de início/problema
+    if (r.temMais) box.prepend(el('button', { className: 'btn2 maisAntigas', textContent: 'Mais antigas', style: 'align-self:center', onclick: () => lerMsgs(true) }));
+    const av = r.aviso || (r.historico === 'completo' ? 'Início da conversa' : !box.querySelector('.m') ? 'Sem mensagens' : '');
+    if (av) box.prepend(el('div', { id: 'aviso', textContent: av }));
   } catch (e) { if (e.message !== 'login') box.append(el('div', { id: 'aviso', textContent: e.message })); }
 }
 
 const ROTULO_CURTO = { image: 'imagem', video: 'vídeo', audio: 'áudio', ptt: 'áudio', document: 'documento', sticker: 'figurinha' };
+const marcaDe = (m) => m.tipo + '|' + m.texto; // muda quando a mensagem é editada ou apagada
 function desenhar(m, autorAnterior, diaAnterior) {
   const nos = [];
   const dia = diaDe(m.data);
@@ -328,7 +394,7 @@ function desenhar(m, autorAnterior, diaAnterior) {
   if (m.interativo) menu(d, m);
   d.append(el('s', { textContent: hora(m.data) }));
   nos.push(d);
-  return { nos, autor, dia };
+  return { nos, autor, dia, marca: marcaDe(m) };
 }
 
 function midia(m) {
@@ -396,7 +462,7 @@ async function confirmar(acao) {
   try {
     const qs = aberta.id ? 'id=' + encodeURIComponent(aberta.id) : 'numero=' + encodeURIComponent(aberta.numero);
     const d = await api('/api/recipient?' + qs);
-    pendente = { ...acao, destino: d.id };
+    pendente = { ...acao, destino: d.id, telefone: d.telefone };
     conf.innerHTML = '';
     conf.append(
       (acao.menu ? 'Responder "' + acao.rotulo + '"' : 'Enviar') + ' para ' + (d.nome || 'sem nome') + (d.grupo ? ' (grupo)' : d.telefone ? ' ' + d.telefone : '') + '? ',
@@ -413,8 +479,12 @@ async function enviar() {
     if (p.menu) await api('/api/interact', { method: 'POST', body: JSON.stringify(p.menu) });
     else { await api('/api/send', { method: 'POST', body: JSON.stringify({ id: p.destino, texto: p.texto }) }); $('texto').value = ''; }
     conf.classList.add('h');
-    if (!aberta.id) { aberta.id = p.destino; $('btnPerfil').classList.remove('h'); }
-    setTimeout(() => { lerMsgs(); carregarLista(); }, 800);
+    // a mensagem enviada volta como novidade; só a conversa nova precisa ser lida pela primeira vez
+    if (aberta && !aberta.id) {
+      const c = aberta;
+      Object.assign(c, { id: p.destino, telefone: p.telefone }); $('btnPerfil').classList.remove('h');
+      setTimeout(() => { if (c === aberta && !c.offset) lerMsgs(); }, 800);
+    }
   } catch (e) { conf.textContent = 'Erro: ' + e.message; }
 }
 $('texto').onkeydown = (e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); revisar(); } };
@@ -452,21 +522,59 @@ async function perfil() {
   } catch (e) { box.textContent = e.message; }
 }
 
-// ---------- Atualização automática (só o banco do servidor; não incomoda o celular) ----------
-let ciclo = 0;
-async function tick() {
-  if (!document.hidden) {
-    const ok = await status();
-    if (ok && conectado) {
-      if (aberta?.id && aberta.offset) await lerMsgs();
-      if (ciclo++ % 3 === 0 && !$('busca').value.trim()) await carregarLista();
+// ---------- Atualização automática, como no WhatsApp Web: carrega a lista uma vez e depois só recebe o que mudou ----------
+// Uma chamada fica esperando no servidor (até 25 s) e volta na hora em que algo acontece.
+let cursor = null, volta = 0;
+function aplicar(conversas) {
+  if (!$('busca').value.trim()) [...conversas].reverse().forEach(posicionar);
+  let agora = null;
+  for (const n of conversas) {
+    if (!n.mudancas.length) continue; // só nome ou não lidas
+    const tipo = n.mudancas.includes('edicao') ? 'edicao' : 'mensagem';
+    // a mesma pessoa pode ter dois ids (telefone e LID): compara também o telefone
+    const mesma = (c) => c && (c.id === n.id || (n.telefone && c.telefone === n.telefone));
+    if (mesma(aberta)) agora = agora === 'edicao' ? agora : tipo;
+    for (const c of guardadas.values()) if (mesma(c) && c.suja !== 'edicao') c.suja = tipo;
+  }
+  return agora && atualizarConversa(agora);
+}
+async function acompanhar() {
+  const eu = ++volta;
+  let falhas = 0;
+  cursor = null;
+  while (eu === volta) {
+    // aba escondida: não pede nada; ao voltar, recebe de uma vez o que perdeu
+    if (document.hidden && cursor) { await new Promise((ok) => document.addEventListener('visibilitychange', ok, { once: true })); continue; }
+    try {
+      if (!cursor) {
+        await Promise.all([status(), carregarLista()]);
+        if (eu !== volta) return;
+        if (!cursor) throw new Error('sem conexão');
+      }
+      // uma leitura da conversa aberta falhou antes: tenta de novo
+      if (aberta?.suja) {
+        const s = aberta.suja; aberta.suja = null;
+        await atualizarConversa(s);
+        if (aberta?.suja) throw new Error('sem conexão');
+      }
+      // voltando de uma falha, responde na hora, para tirar o aviso sem demora
+      const r = await api(`/api/novidades?desde=${encodeURIComponent(cursor)}&espera=${falhas ? 0 : 25}`);
+      if (eu !== volta) return;
+      cursor = r.cursor;
+      if (falhas || !r.atualizado || !conectado) await status(); // caiu, voltou ou QR novo
+      falhas = 0;
+      if (r.recarregar) {
+        for (const c of guardadas.values()) c.suja = 'edicao';
+        await Promise.all([$('busca').value.trim() ? null : carregarLista(), atualizarConversa('edicao')]);
+      } else if (r.conversas) await aplicar(r.conversas);
+    } catch (e) {
+      if (e.message === 'login' || eu !== volta) return;
+      $('estado').textContent = e.message;
+      await new Promise((ok) => setTimeout(ok, Math.min(30_000, 2_000 * 2 ** falhas++)));
     }
   }
-  setTimeout(tick, 5000);
 }
-async function iniciar() {
-  if (await status()) { carregarLista(); setTimeout(tick, 5000); }
-}
+const iniciar = acompanhar;
 iniciar();
 </script>
 </body>

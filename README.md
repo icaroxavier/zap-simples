@@ -48,7 +48,7 @@ Tem o visual do WhatsApp (lista à esquerda, conversa à direita; no celular, um
 - O status só aparece quando o WhatsApp **não** está conectado.
 - Para começar uma conversa nova, digite o número na pesquisa.
 - Todo envio ou resposta a menu mostra o destinatário real e pede confirmação.
-- A tela se atualiza sozinha a cada 5 s, sem consultar o celular.
+- A tela funciona como o WhatsApp Web: carrega a lista uma vez e depois só recebe o que mudou, quase na hora e sem consultar o celular. As 10 últimas conversas abertas ficam prontas na memória da página.
 - Envios ficam registrados em `zap.send_log`.
 
 ## Rodar localmente
@@ -69,12 +69,25 @@ Mande o header `x-api-key: <sua chave>` em todas as chamadas. Cada conta tem a s
 | Status / QR | `GET /api/status` (inclui `somenteLeitura` e `login`) |
 | Minha conta | `GET /api/conta`, `POST /api/conta/nova-chave`, `POST /api/conta/excluir` com `{"pass":"..."}` |
 | Conversas (mais recentes primeiro) | `GET /api/chats?q=nome&limit=10&offset=0` |
+| **Teve novidade?** | `GET /api/novidades?desde=<cursor>&espera=25` |
+| Só as mensagens novas | `GET /api/messages?id=...&depois=<id da última que você tem>` |
 | Buscar contatos (quem conversou por último primeiro) | `GET /api/contacts?q=joao&limit=10&offset=0` |
 | Ler mensagens | `GET /api/messages?id=<id da conversa ou contato>&limit=20&offset=0` |
 | Baixar mídia | `GET /api/media?chat=...&id=...` (a URL já vem pronta em `midia.url`) |
 | Dados do contato ou grupo | `GET /api/contact?id=...` ou `?numero=5511...` (produtos: `&produtos=10&cursor=...`, experimental) |
 | Conferir destinatário | `GET /api/recipient?id=...` ou `?numero=5511...` → nome e telefone real |
 | Enviar | `POST /api/send` com `{"id":"...","texto":"oi"}` ou `{"numero":"5511999999999","texto":"oi"}` |
+
+### Como acompanhar com o mínimo de chamadas
+
+1. `GET /api/chats?limit=20` uma vez. Guarde o `cursor`.
+2. `GET /api/novidades?desde=<cursor>&espera=25`. A resposta fica segurada até algo mudar (ou até 25 s). Sem `espera`, responde na hora. Sempre guarde o `cursor` que veio.
+   - Nada novo: `{"mudou":false,"atualizado":true,"cursor":"..."}` (não consulta o banco).
+   - Algo novo: `conversas` traz só as que mudaram, já com prévia, horário e não lidas. `mudancas` diz o que houve: `mensagem` (chegou ou foi enviada), `edicao` (editada, apagada ou chegou atrasada) ou vazio (só nome ou não lidas).
+   - `recarregar: true`: o servidor reiniciou ou mudou coisa demais (mais de 50 conversas). Volte ao passo 1.
+3. Precisa do texto? `GET /api/messages?id=...&depois=<id>` traz só as posteriores, da mais antiga para a mais nova; com `temMais`, repita com o id da última. Pode repetir mensagens do mesmo segundo: ignore pelo `id`. Se veio `edicao`, leia de novo sem `depois`.
+
+`atualizado: false` significa WhatsApp desconectado: "nada novo" não quer dizer que ninguém escreveu.
 
 - Listas paginadas: `{ itens, total, temMais, proximoOffset }`. Limites: 50 por página nas buscas, 100 nas mensagens.
 - Telefone real (`+55...`) em conversas, autores e destinatários, mesmo quando o WhatsApp usa `@lid`.

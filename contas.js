@@ -86,12 +86,17 @@ export async function porLogin(login) {
   const r = await q('select id, login, senha_hash, schema from contas.usuarios where login = $1', [String(login || '').trim().toLowerCase()]);
   return r.rows[0] || null;
 }
-export async function porId(id) {
-  const r = await q('select id, login, schema from contas.usuarios where id = $1', [id]);
-  return r.rows[0] || null;
-}
-// cache curto para não ir ao banco em toda chamada da API
+// caches curtos para não ir ao banco em toda chamada (cookie ou chave de API)
+const cacheId = new Map();
 const cacheChave = new Map();
+export async function porId(id) {
+  const c = cacheId.get(id);
+  if (c && Date.now() - c.em < 60_000) return c.u;
+  const r = await q('select id, login, schema from contas.usuarios where id = $1', [id]);
+  const u = r.rows[0] || null;
+  if (u) cacheId.set(id, { u, em: Date.now() });
+  return u;
+}
 export async function porChave(chave) {
   if (!chave) return null;
   const h = hashChave(chave);
@@ -121,4 +126,5 @@ export async function excluirConta(u) {
   await q(`drop schema if exists ${u.schema} cascade`);
   await q('delete from contas.usuarios where id = $1', [u.id]);
   cacheChave.clear();
+  cacheId.clear();
 }

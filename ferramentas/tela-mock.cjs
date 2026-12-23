@@ -36,15 +36,39 @@ app.post('/login', (q, r) => { auth = true; r.json({ ok: true }); });
 app.post('/logout', (q, r) => { auth = false; r.json({ ok: true }); });
 app.use('/api', (q, r, n) => auth ? n() : r.status(401).json({ erro: 'não autenticado' }));
 app.get('/api/status', (q, r) => r.json({ state: 'conectado', qr: null, somenteLeitura: false }));
-app.get('/api/chats', (q, r) => { const t = (q.query.q || '').toLowerCase(); const it = chats.filter((c) => c.nome.toLowerCase().includes(t)); r.json({ itens: it, total: it.length, temMais: false, proximoOffset: null }); });
+app.get('/api/chats', (q, r) => { const t = (q.query.q || '').toLowerCase(); const it = chats.filter((c) => c.nome.toLowerCase().includes(t)); r.json({ itens: it, total: it.length, temMais: false, proximoOffset: null, atualizado: true, cursor: 'mock.' + versao }); });
+// novidades: como no servidor real, segura a resposta até algo mudar
+let versao = 0; const mudou = new Map(); const esperando = new Set();
+function marcar(id, tipo) { mudou.set(id, { v: ++versao, tipo }); for (const f of [...esperando]) f(); }
+app.get('/api/novidades', async (q, r) => {
+  const n = Number(String(q.query.desde).split('.')[1]);
+  if (n === versao) await new Promise((ok) => { const f = () => { clearTimeout(t); esperando.delete(f); ok(); }; const t = setTimeout(f, (Number(q.query.espera) || 0) * 1000); esperando.add(f); });
+  const conversas = chats.filter((c) => mudou.get(c.id)?.v > n).map((c) => ({ ...c, mudancas: [mudou.get(c.id).tipo] }));
+  r.json({ mudou: !!conversas.length, atualizado: true, cursor: 'mock.' + versao, ...(conversas.length && { conversas }) });
+});
+function nova(id, texto, deMim) {
+  const data = new Date().toISOString(), c = chats.find((x) => x.id === id);
+  (msgs[id] ||= []).push({ id: 'n' + Date.now() + versao, chat: id, deMim, autor: { nome: deMim ? 'Eu' : c?.nome }, tipo: 'chat', suportado: true, texto, data });
+  if (c) { c.ultimaMensagem = { data, deMim, tipo: 'chat', previa: texto }; if (!deMim) c.naoLidas++; }
+  chats.sort((a, b) => (a.ultimaMensagem.data < b.ultimaMensagem.data ? 1 : -1));
+  marcar(id, 'mensagem');
+}
+// simula o celular: /simular?id=...&texto=... (recebe) ou &editar=<id da mensagem>
+app.get('/simular', (q, r) => {
+  const { id, texto, editar } = q.query;
+  if (editar) { msgs[id].find((x) => x.id === editar).texto = texto; marcar(id, 'edicao'); } else nova(id, texto, false);
+  r.json({ ok: true });
+});
 app.get('/api/contacts', (q, r) => r.json({ itens: [{ id: '444@s.whatsapp.net', nome: 'Ana Lima', telefone: '+5585944440000' }], total: 1, temMais: false }));
 app.get('/api/messages', (q, r) => {
-  const all = msgs[q.query.id] || []; const off = Number(q.query.offset) || 0;
+  const all = msgs[q.query.id] || [];
+  if (q.query.depois) return r.json({ itens: all.slice(all.findIndex((x) => x.id === q.query.depois) + 1), temMais: false, atualizado: true });
+  const off = Number(q.query.offset) || 0;
   const page = all.slice(Math.max(0, all.length - off - 20), all.length - off);
   r.json({ itens: page, temMais: q.query.id === '111@s.whatsapp.net' && off === 0, proximoOffset: off + page.length, atualizado: true, historico: off ? 'completo' : 'nao_confirmado' });
 });
 app.get('/api/recipient', (q, r) => { const c = chats.find((x) => x.id === q.query.id); r.json({ id: q.query.id || q.query.numero + '@s.whatsapp.net', nome: c?.nome, telefone: c?.telefone || '+' + q.query.numero, grupo: c?.grupo }); });
-app.post('/api/send', (q, r) => { (msgs[q.body.id] ||= []).push({ id: 'n' + Date.now(), chat: q.body.id, deMim: true, autor: { nome: 'Eu' }, tipo: 'chat', suportado: true, texto: q.body.texto, data: new Date().toISOString() }); r.json({ ok: true, destino: {} }); });
+app.post('/api/send', (q, r) => { nova(q.body.id, q.body.texto, true); r.json({ ok: true, destino: {} }); });
 app.post('/api/interact', (q, r) => r.json({ ok: true, resposta: 'ok' }));
 app.get('/api/contact', (q, r) => r.json({ nome: 'Ana Souza', telefone: '+5585911110000', nomes: { salvoNaAgenda: 'Ana Souza', perfil: 'Ana' }, recado: { texto: 'Disponível' }, avisos: { foto: 'privada' } }));
 const P = process.env.PORT || 3999; app.listen(P, () => console.log("mock em " + P));

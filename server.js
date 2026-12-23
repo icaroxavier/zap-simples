@@ -201,29 +201,20 @@ const resposta = (itens, total, { limit, offset }) => {
   return { itens, total, temMais, proximoOffset: temMais ? offset + limit : null };
 };
 
-// Conversas, da mais recente para a mais antiga. ?q= filtra por nome ou número
-app.get('/api/chats', auth, async (req, res) => {
-  const p = pag(req, 10, 50);
-  const texto = (req.query.q || '').trim();
-  const dig = texto.replace(/\D/g, '');
-  const r = await q(
-    `select *, count(*) over() as total from zap.chat_view
-     where ($1 = '' or display_name ilike '%' || $1 || '%' or ($2 <> '' and phone like '%' || $2 || '%'))
-     order by last_ts desc nulls last limit $3 offset $4`,
-    [texto, dig, p.limit, p.offset]);
-  const total = Number(r.rows[0]?.total || 0);
-  // completa o que faltar: telefone de @lid ainda sem mapeamento e prévia a partir da última mensagem
-  for (const c of r.rows) {
-    if (!c.is_group && !c.phone) c.phone = (await telefoneDe(c.jid).catch(() => null))?.slice(1) || null;
-    if (c.last_preview == null && c.last_raw) {
-      try {
-        const m = JSON.parse(c.last_raw, BufferJSON.reviver);
-        const info = infoMensagem(m);
-        if (info) { c.last_preview = previa(info.tipo, info.texto); c.last_type = info.tipo; c.last_from_me = !!m.key?.fromMe; }
-      } catch {}
-    }
+// a mensagem completa (last_raw) é grande e só serve quando falta a prévia
+const COLUNAS_CONVERSA = `jid, is_group, unread, last_ts, last_preview, last_type, last_from_me, phone, display_name,
+  case when last_preview is null then last_raw end as last_raw`;
+// Linha do banco -> conversa da API. Completa o que faltar: telefone de @lid ainda sem mapeamento e prévia
+async function conversaDaApi(c) {
+  if (!c.is_group && !c.phone) c.phone = (await telefoneDe(c.jid).catch(() => null))?.slice(1) || null;
+  if (c.last_preview == null && c.last_raw) {
+    try {
+      const m = JSON.parse(c.last_raw, BufferJSON.reviver);
+      const info = infoMensagem(m);
+      if (info) { c.last_preview = previa(info.tipo, info.texto); c.last_type = info.tipo; c.last_from_me = !!m.key?.fromMe; }
+    } catch {}
   }
-  res.json(resposta(r.rows.map((c) => ({
+  return {
     id: c.jid,
     nome: c.display_name || tel(c.phone),
     telefone: c.is_group ? null : tel(c.phone),
@@ -232,7 +223,50 @@ app.get('/api/chats', auth, async (req, res) => {
     ultimaMensagem: c.last_ts ? {
       data: iso(c.last_ts), deMim: c.last_from_me, tipo: c.last_type, previa: c.last_preview,
     } : null,
-  })), total, p));
+  };
+}
+
+// Conversas, da mais recente para a mais antiga. ?q= filtra por nome ou número.
+// `cursor`: ponto de partida para /api/novidades (lido antes da consulta, para não perder nada no meio)
+app.get('/api/chats', auth, async (req, res) => {
+  const p = pag(req, 10, 50);
+  const texto = (req.query.q || '').trim();
+  const dig = texto.replace(/\D/g, '');
+  const cursor = req.conta.cursor(), atualizado = wa.state === 'conectado';
+  // sem busca: escolhe a página pelo índice e só resolve nome e telefone dessas conversas
+  const [r, t] = texto
+    ? [await q(
+      `select ${COLUNAS_CONVERSA}, count(*) over() as total from zap.chat_view
+       where display_name ilike '%' || $1 || '%' or ($2 <> '' and phone like '%' || $2 || '%')
+       order by last_ts desc nulls last limit $3 offset $4`, [texto, dig, p.limit, p.offset])]
+    : await Promise.all([
+      q(`select ${COLUNAS_CONVERSA} from zap.chat_view
+         where jid = any(array(select c.jid from zap.chats c order by c.last_ts desc nulls last limit $1 offset $2))
+         order by last_ts desc nulls last`, [p.limit, p.offset]),
+      q('select count(*) as total from zap.chats'),
+    ]);
+  const total = Number((t || r).rows[0]?.total || 0);
+  res.json({ ...resposta(await Promise.all(r.rows.map(conversaDaApi)), total, p), atualizado, cursor });
+});
+
+// Só o que mudou desde `desde` (cursor de /api/chats ou da chamada anterior). Nada mudou = não toca no banco.
+// ?espera=25 segura a resposta até algo mudar (ou até 25 s): fica quase em tempo real com o mínimo de chamadas.
+const MAX_NOVIDADES = 50;
+app.get('/api/novidades', auth, async (req, res) => {
+  const { conta } = req;
+  const desde = String(req.query.desde || '');
+  const espera = Math.min(Math.max(Number(req.query.espera) || 0, 0), 25);
+  if (desde && espera) await conta.esperarNovidade(desde, espera * 1000, res);
+  if (res.destroyed) return; // o cliente desistiu
+  const base = { atualizado: wa.state === 'conectado', cursor: conta.cursor() };
+  if (!desde) return res.json({ mudou: false, ...base });
+  const lista = conta.novidadesDesde(desde);
+  if (!lista || lista.length > MAX_NOVIDADES) return res.json({ mudou: true, recarregar: true, ...base });
+  if (!lista.length) return res.json({ mudou: false, ...base });
+  const tipos = new Map(lista.map((x) => [x.jid, x.tipos]));
+  const r = await q(`select ${COLUNAS_CONVERSA} from zap.chat_view where jid = any($1) order by last_ts desc nulls last`, [[...tipos.keys()]]);
+  const conversas = await Promise.all(r.rows.map(async (c) => ({ ...await conversaDaApi(c), mudancas: tipos.get(c.jid) })));
+  res.json({ mudou: conversas.length > 0, ...base, ...(conversas.length && { conversas }) });
 });
 
 // Contatos (pessoas com telefone), quem conversou por último primeiro
@@ -333,19 +367,7 @@ function detalhes(item, raw) {
   if (item.tipo === 'poll_creation') item.enquete = { pergunta: c.name, opcoes: (c.options || []).map((o) => o.optionName) };
 }
 
-// Mensagens de uma conversa, das mais novas para as mais antigas:
-// ?id=<id da conversa>&limit=20&offset=0  (offset=20 traz as 20 anteriores)
-app.get('/api/messages', auth, async (req, res) => {
-  const p = pag(req, 20, 100);
-  if (!req.query.id) return res.status(400).json({ erro: 'informe ?id= da conversa' });
-  const jid = jidNormalizedUser(req.query.id);
-  const jids = await jidsDaConversa(jid);
-  const conversas = await q('select jid from zap.chats where jid = any($1) order by last_ts desc nulls last', [jids]);
-  if (!conversas.rows.length) return res.status(404).json({ erro: 'conversa não encontrada: ' + req.query.id });
-  // abriu a conversa: a partir de agora as mensagens dela ficam guardadas (cache)
-  await ativarCache(conversas.rows.map((x) => x.jid));
-
-  const consultar = () => q(`select m.chat_jid, m.id, m.from_me, m.sender_jid, m.push_name, m.ts, m.type, m.body, m.raw,
+const CONSULTA_MENSAGENS = `select m.chat_jid, m.id, m.from_me, m.sender_jid, m.push_name, m.ts, m.type, m.body, m.raw,
             coalesce(ct.name, ct.notify, ct.verified_name) as nome_contato,
             coalesce(case when m.sender_jid like '%@s.whatsapp.net' then m.sender_jid end, lm.pn) as sender_pn
      from zap.messages m
@@ -355,8 +377,60 @@ app.get('/api/messages', auth, async (req, res) => {
        where c.jid = m.sender_jid or c.jid = lm.pn or c.lid = m.sender_jid
        order by (c.name is not null) desc limit 1
      ) ct on true
-     where m.chat_jid = any($1)
-     order by m.ts desc limit $2 offset $3`, [jids, p.limit + 1, p.offset]);
+     where m.chat_jid = any($1)`;
+// Linha do banco -> mensagem da API
+async function mensagemDaApi(m) {
+  const item = {
+    id: m.id,
+    chat: m.chat_jid,
+    deMim: m.from_me,
+    autor: m.from_me
+      ? { nome: 'Eu', telefone: null }
+      : { id: m.sender_jid, nome: m.nome_contato || m.push_name || null, telefone: m.sender_pn ? tel(m.sender_pn.split('@')[0]) : await telefoneDe(m.sender_jid) },
+    tipo: tipoDe(m.type),
+    tipoRotulo: ROTULO[tipoDe(m.type)] || m.type,
+    suportado: tipoDe(m.type) in ROTULO,
+    texto: m.body || '',
+    data: iso(m.ts),
+    encaminhada: false,
+  };
+  if (m.type !== 'chat' || m.raw.includes('isForwarded') || m.raw.includes('quotedMessage')) {
+    try { detalhes(item, m.raw); } catch {}
+  }
+  if (item.tipo === 'interativo' || item.tipo === 'resposta') {
+    try { await detalhesInterativo(item, m.raw); } catch (e) { console.error('menu ilegível:', e.message); }
+  }
+  return item;
+}
+
+// Mensagens de uma conversa, das mais novas para as mais antigas:
+// ?id=<id da conversa>&limit=20&offset=0  (offset=20 traz as 20 anteriores)
+// ?id=...&depois=<id da última mensagem que você tem>  só as mais novas que ela
+app.get('/api/messages', auth, async (req, res) => {
+  const p = pag(req, 20, 100);
+  if (!req.query.id) return res.status(400).json({ erro: 'informe ?id= da conversa' });
+  const jid = jidNormalizedUser(req.query.id);
+  const jids = await jidsDaConversa(jid);
+  if (req.query.depois) {
+    await ativarCache(jids);
+    // O horário do WhatsApp só tem segundos: inclui as do mesmo segundo (podem repetir; ignore pelo id).
+    // Página de pelo menos 20 para essas repetições não travarem o avanço.
+    const limite = Math.max(p.limit, 20);
+    const r = await q(`with ref as (select max(ts) as ts from zap.messages where chat_jid = any($1) and id = $2)
+      ${CONSULTA_MENSAGENS} and m.id <> $2 and m.ts >= (select ts from ref) order by m.ts, m.id limit $3`, [jids, req.query.depois, limite + 1]);
+    const atualizado = wa.state === 'conectado';
+    if (!r.rows.length) {
+      const existe = await q('select 1 from zap.messages where chat_jid = any($1) and id = $2 limit 1', [jids, req.query.depois]);
+      if (!existe.rows.length) return res.status(404).json({ erro: 'mensagem de "depois" não encontrada nesta conversa: leia sem "depois"' });
+    }
+    return res.json({ itens: await Promise.all(r.rows.slice(0, limite).map(mensagemDaApi)), temMais: r.rows.length > limite, atualizado });
+  }
+  const conversas = await q('select jid from zap.chats where jid = any($1) order by last_ts desc nulls last', [jids]);
+  if (!conversas.rows.length) return res.status(404).json({ erro: 'conversa não encontrada: ' + req.query.id });
+  // abriu a conversa: a partir de agora as mensagens dela ficam guardadas (cache)
+  await ativarCache(conversas.rows.map((x) => x.jid));
+
+  const consultar = () => q(`${CONSULTA_MENSAGENS} order by m.ts desc limit $2 offset $3`, [jids, p.limit + 1, p.offset]);
   let r = await consultar();
   // `atualizado`: conectado ao WhatsApp, então as mensagens novas chegam em tempo real e as recentes estão em dia.
   // `historico`: só sobre mensagens MAIS ANTIGAS que as que estão salvas:
@@ -400,29 +474,7 @@ app.get('/api/messages', auth, async (req, res) => {
   }
   const linhas = r.rows.slice(0, p.limit).reverse(); // ordem cronológica
 
-  const itens = await Promise.all(linhas.map(async (m) => {
-    const item = {
-      id: m.id,
-      chat: m.chat_jid,
-      deMim: m.from_me,
-      autor: m.from_me
-        ? { nome: 'Eu', telefone: null }
-        : { id: m.sender_jid, nome: m.nome_contato || m.push_name || null, telefone: m.sender_pn ? tel(m.sender_pn.split('@')[0]) : await telefoneDe(m.sender_jid) },
-      tipo: tipoDe(m.type),
-      tipoRotulo: ROTULO[tipoDe(m.type)] || m.type,
-      suportado: tipoDe(m.type) in ROTULO,
-      texto: m.body || '',
-      data: iso(m.ts),
-      encaminhada: false,
-    };
-    if (m.type !== 'chat' || m.raw.includes('isForwarded') || m.raw.includes('quotedMessage')) {
-      try { detalhes(item, m.raw); } catch {}
-    }
-    if (item.tipo === 'interativo' || item.tipo === 'resposta') {
-      try { await detalhesInterativo(item, m.raw); } catch (e) { console.error('menu ilegível:', e.message); }
-    }
-    return item;
-  }));
+  const itens = await Promise.all(linhas.map(mensagemDaApi));
   res.json({
     itens,
     temMais,

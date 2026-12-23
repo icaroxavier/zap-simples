@@ -67,7 +67,7 @@ Variáveis de ambiente: `APP_USER`, `APP_PASS`, `API_KEY`, `DATABASE_URL`, `PORT
     - horas em HH:MM e autor só quando muda;
     - mídia como `[imagem]`;
     - status só aparece quando está desconectado;
-    - atualização a cada 5 s, só do banco.
+    - atualização a cada 5 s, só do banco (trocada em 22/12, ver item 14).
 
 11. **30/11**: a Render suspendeu o serviço por cobrança. Foi criado o "despertador" para o plano grátis: o servidor se visita a cada 10 min e há um GitHub Actions de reserva a cada 30 min. Falta o dono trocar o plano para Free e regularizar a conta na Render.
 12. **03/12**: várias contas. Decisões:
@@ -78,6 +78,11 @@ Variáveis de ambiente: `APP_USER`, `APP_PASS`, `API_KEY`, `DATABASE_URL`, `PORT
     - A conta principal é semeada de `APP_USER`/`APP_PASS`/`API_KEY` e continua com o schema `zap`.
     - Limites: `MAX_CONTAS` (5 por padrão, por causa da memória), 3 cadastros por IP por hora, e um QR não lido para a conexão até a pessoa voltar.
 13. **22/12**: a sessão do WhatsApp foi perdida (última atualização em 11/12) e ninguém percebeu, porque o `/healthz` responde `ok` mesmo sem WhatsApp. Foi criado o `/healthz/whatsapp`, e o despertador passou a falhar quando a conta principal está desconectada. A causa da queda não foi descoberta (os logs já tinham expirado).
+14. **22/12**: menos requests, no modelo do WhatsApp Web (carregar uma vez, depois só diferenças). Antes a tela pedia status e mensagens a cada 5 s e a lista a cada 15 s.
+    - Cada conta tem um contador de mudanças **na memória** (`marcar()` em wa.js) e `/api/novidades` responde a partir dele; "nada mudou" não toca no banco. O cursor é `<época>.<versão>`, e a época muda a cada reinício.
+    - Escolhemos long polling em vez de WebSocket/SSE: a mesma chamada serve para a tela e para a outra IA. Toda gravação que muda uma conversa precisa chamar `marcar()` **depois** de gravar.
+    - Mensagens atrasadas contam como `edicao`, porque entram no meio da conversa e o `depois=` não as traria.
+    - A lista escolhe a página pelo índice antes de resolver nomes, e a conta do cookie fica 60 s em cache.
 
 ## Como as coisas funcionam (detalhes que não estão no README)
 

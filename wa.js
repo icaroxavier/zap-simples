@@ -4,6 +4,7 @@ import makeWASocket, {
   getContentType, isJidBroadcast, isJidGroup, isJidNewsletter, isJidStatusBroadcast, isLidUser,
   jidNormalizedUser, makeCacheableSignalKeyStore, normalizeMessageContent, toNumber,
 } from 'baileys';
+import { randomBytes } from 'node:crypto';
 import { hostname } from 'node:os';
 import pino from 'pino';
 import QRCode from 'qrcode';
@@ -153,7 +154,59 @@ export async function removerInstancia(id) {
 function criarInstancia({ id, login, schema }) {
 const q = consultaDaConta(schema);
 const upsertMany = (tabela, cols, rows, conflito, atualizar) => upsertManyBase(tabela, cols, rows, conflito, atualizar, q);
-const wa = { sock: null, state: 'parado', qr: null, me: null };
+// ---------- Novidades: o que mudou desde a última consulta (como o WhatsApp Web, que só recebe diferenças) ----------
+// Fica só na memória: responder "nada mudou" não toca no banco. Cada mudança ganha um número (versao);
+// o cursor é "<época>.<versao>". A época muda quando o servidor reinicia, e aí quem consulta recarrega a lista.
+const EPOCA = randomBytes(4).toString('hex');
+let versao = 0;
+const mudancas = new Map(); // chat_jid -> { v, mensagem?, edicao? } (versão da última mudança de cada tipo)
+const ouvintes = new Set(); // consultas em espera (long polling)
+let timerAviso = null;
+function acordar() {
+  if (timerAviso || !ouvintes.size) return;
+  // junta mudanças que chegam em rajada numa resposta só
+  timerAviso = setTimeout(() => { timerAviso = null; for (const fn of [...ouvintes]) fn(); }, 100);
+}
+// Chamar só depois de gravar no banco. Sem tipos = mudou só algum dado (nome, não lidas).
+function marcar(jid, ...tipos) {
+  const m = mudancas.get(jid) || {};
+  m.v = ++versao;
+  for (const t of tipos) m[t] = versao;
+  mudancas.set(jid, m);
+  acordar();
+}
+const cursor = () => `${EPOCA}.${versao}`;
+const lerCursor = (c) => {
+  const [epoca, n] = String(c).split('.');
+  return epoca === EPOCA && /^\d+$/.test(n || '') && Number(n) <= versao ? Number(n) : null;
+};
+// null = cursor desconhecido (servidor reiniciou): recarregar tudo
+function novidadesDesde(c) {
+  const n = lerCursor(c);
+  if (n == null) return null;
+  return [...mudancas].filter(([, m]) => m.v > n)
+    .map(([jid, m]) => ({ jid, tipos: ['mensagem', 'edicao'].filter((t) => m[t] > n) }));
+}
+// Espera até `ms` por qualquer mudança (inclusive conectar/desconectar). `res`: desiste se o cliente for embora.
+function esperarNovidade(c, ms, res) {
+  if (lerCursor(c) !== versao || ouvintes.size >= 20) return Promise.resolve();
+  return new Promise((resolve) => {
+    const fim = () => { clearTimeout(timer); ouvintes.delete(fim); res.off('close', fim); resolve(); };
+    const timer = setTimeout(fim, ms);
+    ouvintes.add(fim);
+    res.on('close', fim);
+  });
+}
+
+// Estado e QR também contam como novidade: quem está esperando fica sabendo na hora
+let estado = 'parado', qrAtual = null;
+const wa = {
+  sock: null, me: null,
+  get state() { return estado; },
+  set state(s) { if (s !== estado) { estado = s; versao++; acordar(); } },
+  get qr() { return qrAtual; },
+  set qr(q) { if (q !== qrAtual) { qrAtual = q; versao++; acordar(); } },
+};
 let desligada = false;
 
 // ---------- Gravação no banco ----------
@@ -192,6 +245,7 @@ async function salvarChats(chats, { absoluto = false } = {}) {
     absoluto ? 'unread = excluded.unread' : 'unread = chats.unread',
     'last_ts = greatest(chats.last_ts, excluded.last_ts)', 'updated_at = now()',
   ]);
+  for (const r of rows) marcar(r.jid);
 }
 
 // ---------- Mensagens: cache sob demanda ----------
@@ -261,9 +315,10 @@ async function salvarMensagens(msgs, { novas = false, usarMemoria = true } = {})
 
   // guarda no banco só as conversas em cache; o resto vai para a memória
   const chatsDoLote = [...new Set([...rows.map((r) => r.chat_jid), ...revogadas.map((x) => x.chat), ...editadas.map((x) => x.chat)])];
-  const emCache = new Set(chatsDoLote.length
-    ? (await q('select jid from zap.chats where cached and jid = any($1)', [chatsDoLote])).rows.map((x) => x.jid)
-    : []);
+  const conhecidos = chatsDoLote.length
+    ? (await q('select jid, cached, last_ts from zap.chats where jid = any($1)', [chatsDoLote])).rows : [];
+  const emCache = new Set(conhecidos.filter((x) => x.cached).map((x) => x.jid));
+  const tsAntes = new Map(conhecidos.map((x) => [x.jid, Number(x.last_ts || 0)]));
   await upsertMensagens(rows.filter((r) => emCache.has(r.chat_jid)));
   if (usarMemoria) rows.filter((r) => !emCache.has(r.chat_jid)).forEach(guardarNaMemoria);
 
@@ -286,6 +341,12 @@ async function salvarMensagens(msgs, { novas = false, usarMemoria = true } = {})
       [r.chat_jid, isJidGroup(r.chat_jid), r.ts, previa(r.type, r.body), r.type, r.from_me, r.id, r.raw, naoLida],
     );
     if (isJidGroup(r.chat_jid)) garantirNomeGrupo(r.chat_jid);
+    const antes = tsAntes.get(r.chat_jid) || 0;
+    // chegou atrasada (mais velha que a última conhecida): entra no meio da conversa, então quem está lendo relê a página.
+    // Histórico antigo pedido ao celular (usarMemoria = false) não é novidade.
+    const atrasada = usarMemoria && rows.some((x) => x.chat_jid === r.chat_jid && x.ts < antes);
+    if (atrasada) marcar(r.chat_jid, 'mensagem', 'edicao');
+    else if (r.ts >= antes) marcar(r.chat_jid, 'mensagem');
   }
 
   // apagadas / editadas: atualiza banco, memória e a prévia (se for a última mensagem)
@@ -294,18 +355,23 @@ async function salvarMensagens(msgs, { novas = false, usarMemoria = true } = {})
     const mem = memoria.get(chat)?.get(id);
     if (mem) Object.assign(mem, { type: 'revoked', body: '' });
     await q("update zap.chats set last_preview = '[mensagem apagada]', last_type = 'revoked' where jid = $1 and last_key = $2", [chat, id]);
+    marcar(chat, 'edicao');
   }
   for (const { chat, id, texto } of editadas) {
     await q('update zap.messages set body = $3 where chat_jid = $1 and id = $2', [chat, id, texto]);
     const mem = memoria.get(chat)?.get(id);
     if (mem) mem.body = texto;
     await q("update zap.chats set last_preview = left($3, 80) where jid = $1 and last_key = $2 and last_type = 'chat'", [chat, id, texto]);
+    marcar(chat, 'edicao');
   }
   return rows.length;
 }
 
 // Alguém abriu a conversa: passa a guardar as mensagens dela e grava o que já está na memória
+const ativadas = new Set(); // já ativadas neste processo: não repete as gravações a cada leitura
 async function ativarCache(jids) {
+  jids = jids.filter((j) => !ativadas.has(j) || memoria.has(j));
+  if (!jids.length) return 0;
   const r = await q('update zap.chats set cached = true where jid = any($1) and not cached returning jid', [jids]);
   const paraGravar = [];
   for (const jid of jids) {
@@ -320,6 +386,7 @@ async function ativarCache(jids) {
     if (info) paraGravar.push(linhaDe(m, info, row.jid));
   }
   await upsertMensagens(paraGravar);
+  jids.forEach((j) => ativadas.add(j));
   return r.rowCount;
 }
 
@@ -386,7 +453,7 @@ async function garantirNomeGrupo(jid) {
   if (r.rows[0]?.name) return;
   try {
     const meta = await wa.sock.groupMetadata(jid);
-    if (meta?.subject) await q('update zap.chats set name = $2 where jid = $1', [jid, meta.subject]);
+    if (meta?.subject) { await q('update zap.chats set name = $2 where jid = $1', [jid, meta.subject]); marcar(jid); }
   } catch {}
 }
 
@@ -519,10 +586,14 @@ async function conectar() {
       const jid = jidNormalizedUser(u.id);
       if (u.unreadCount === 0) await q('update zap.chats set unread = 0 where jid = $1', [jid]); // lida no celular
       if (u.name) await q('update zap.chats set name = $2 where jid = $1', [jid, u.name]);
+      if (u.unreadCount === 0 || u.name) marcar(jid);
     }
   }));
   sock.ev.on('groups.update', (gs) => enfileirar('grupos', async () => {
-    for (const g of gs) if (g.id && g.subject) await q('update zap.chats set name = $2 where jid = $1', [jidNormalizedUser(g.id), g.subject]);
+    for (const g of gs) if (g.id && g.subject) {
+      await q('update zap.chats set name = $2 where jid = $1', [jidNormalizedUser(g.id), g.subject]);
+      marcar(jidNormalizedUser(g.id));
+    }
   }));
   sock.ev.on('messages.upsert', ({ messages, type }) =>
     enfileirar('mensagens', () => salvarMensagens(messages, { novas: type === 'notify' })));
@@ -587,5 +658,5 @@ function garantir() {
   conectar().catch((e) => { wa.state = 'erro: ' + e.message; });
 }
 
-return { id, login, schema, q, wa, conectar, garantir, encerrar, ativarCache, buscarNoCelular, enviarConteudo, telefoneDe, baixarMidia, ficarOffline };
+return { id, login, schema, q, wa, conectar, garantir, encerrar, ativarCache, buscarNoCelular, enviarConteudo, telefoneDe, baixarMidia, ficarOffline, cursor, novidadesDesde, esperarNovidade };
 }
