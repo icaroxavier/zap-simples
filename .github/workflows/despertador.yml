@@ -9,6 +9,15 @@ on:
 jobs:
   visita:
     runs-on: ubuntu-latest
-    timeout-minutes: 3
+    timeout-minutes: 6
     steps:
-      - run: curl -fsS -m 90 --retry 2 https://zap-simples.onrender.com/healthz
+      - name: Acordar o servidor
+        run: curl -fsS -m 90 --retry 2 https://zap-simples.onrender.com/healthz
+      # Falha (e o GitHub avisa) se o WhatsApp da conta principal não estiver conectado.
+      # Tenta por cerca de 2 min, para não alarmar enquanto o servidor acorda ou reconecta.
+      - name: Conferir o WhatsApp da conta principal
+        run: |
+          curl -fsS -m 30 --retry 4 --retry-delay 30 https://zap-simples.onrender.com/healthz/whatsapp || {
+            echo "::error::WhatsApp desconectado. Entre em https://zap-simples.onrender.com e, se aparecer o QR, leia no celular."
+            exit 1
+          }

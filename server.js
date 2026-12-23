@@ -3,7 +3,7 @@ import crypto from 'node:crypto';
 import { BufferJSON, isJidGroup, jidNormalizedUser } from 'baileys';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { verificarTotp } from './totp.js';
-import { conectarTodas, encerrarTodas, infoMensagem, instanciaDe, previa, removerInstancia } from './wa.js';
+import { conectarTodas, encerrarTodas, infoMensagem, instanciaDe, previa, principalConectada, removerInstancia } from './wa.js';
 import * as contas from './contas.js';
 import { lerInterativo, montarResposta, textoDaResposta, TIPOS_INTERATIVOS, TIPOS_RESPOSTA } from './interativo.js';
 
@@ -99,6 +99,12 @@ app.get('/auth-info', async (req, res) => {
   res.json({ doisFatores: !!TOTP_SECRET, cadastro: CADASTRO_ABERTO && !cheio, convite: !!CODIGO_CONVITE });
 });
 app.get('/healthz', (req, res) => res.json({ ok: true }));
+// Separado do /healthz: sem WhatsApp o servidor continua saudável (é nele que se lê o QR).
+// O despertador do GitHub consulta aqui e falha quando a conta principal cai. É público: só diz sim ou não.
+app.get('/healthz/whatsapp', (req, res) => {
+  const ok = principalConectada();
+  res.status(ok ? 200 : 503).json({ ok });
+});
 
 function abrirSessao(res, req, id) {
   const token = crypto.randomBytes(24).toString('hex');

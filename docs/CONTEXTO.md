@@ -77,6 +77,7 @@ Variáveis de ambiente: `APP_USER`, `APP_PASS`, `API_KEY`, `DATABASE_URL`, `PORT
     - O papel do banco `zap_app` ganhou `CREATE` no banco, para criar os schemas das contas novas (migração `contas_multiusuario`). Ele tem `bypassrls`, e a API pública do Supabase não vê nada.
     - A conta principal é semeada de `APP_USER`/`APP_PASS`/`API_KEY` e continua com o schema `zap`.
     - Limites: `MAX_CONTAS` (5 por padrão, por causa da memória), 3 cadastros por IP por hora, e um QR não lido para a conexão até a pessoa voltar.
+13. **22/12**: a sessão do WhatsApp foi perdida (última atualização em 11/12) e ninguém percebeu, porque o `/healthz` responde `ok` mesmo sem WhatsApp. Foi criado o `/healthz/whatsapp`, e o despertador passou a falhar quando a conta principal está desconectada. A causa da queda não foi descoberta (os logs já tinham expirado).
 
 ## Como as coisas funcionam (detalhes que não estão no README)
 

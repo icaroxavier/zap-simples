@@ -134,6 +134,8 @@ export async function conectarTodas() {
     if (await temSessao(c.q)) c.conectar().catch((e) => console.error(`[${u.login}] falha ao conectar:`, e.message));
   }
 }
+// O WhatsApp da conta principal (schema zap) está conectado agora? (usado pelo /healthz/whatsapp)
+export const principalConectada = () => [...instancias.values()].some((c) => c.schema === 'zap' && c.wa.state === 'conectado');
 // Servidor desligando (deploy): fecha tudo sem reconectar
 export async function encerrarTodas() {
   encerrando = true;

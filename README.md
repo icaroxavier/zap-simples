@@ -100,6 +100,7 @@ Mande o header `x-api-key: <sua chave>` em todas as chamadas. Cada conta tem a s
 
 - **Limite de login**: 5 erros por IP a cada 15 min (e 30 no total) bloqueiam por 15 min.
 - **Modo só leitura**: `READ_ONLY=true` nas variáveis de ambiente.
+- **Aviso de queda**: `GET /healthz/whatsapp` (público) responde 200 com o WhatsApp da conta principal conectado e 503 sem ele. O despertador do GitHub consulta esse endereço e falha se a conta estiver fora.
 - **2FA**: `node ativar-2fa.js` gera o segredo; coloque `TOTP_SECRET` nas variáveis de ambiente. A chave de API continua funcionando sem 2FA.
 
 ## Limitações conhecidas
