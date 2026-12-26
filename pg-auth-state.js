@@ -58,6 +58,6 @@ export const limparSessao = (q) => q("delete from zap.auth where id not like 'in
 
 // A conta já foi vinculada a um celular alguma vez? (tem sessão salva)
 export async function temSessao(q) {
-  const r = await q("select value from zap.auth where id = 'creds'").catch(() => ({ rows: [] }));
+  const r = await q("select value from zap.auth where id = 'creds'"); // banco fora do ar não é "sem sessão": quem chama tenta de novo
   try { return !!(r.rows[0] && JSON.parse(r.rows[0].value).me); } catch { return false; }
 }

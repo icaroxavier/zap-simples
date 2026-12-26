@@ -39,7 +39,19 @@ for (const metodo of ['log', 'info', 'warn']) {
   };
 }
 
-contas.prepararBanco().then(contas.atualizarSchemas).then(conectarTodas).catch((e) => console.error('falha ao iniciar:', e));
+// Se o banco falhar ao iniciar, tenta de novo até dar
+async function iniciarContas(vez = 0) {
+  try {
+    await contas.prepararBanco();
+    await contas.atualizarSchemas();
+    conectarTodas();
+  } catch (e) {
+    const ms = Math.min(60_000, 2_000 * 2 ** vez);
+    console.error(`falha ao iniciar (tento de novo em ${ms / 1000} s):`, e.message);
+    setTimeout(iniciarContas, ms, Math.min(vez + 1, 5));
+  }
+}
+iniciarContas();
 
 // ---------- Contas, login e chave de API ----------
 // Login por usuário e senha (cookie) ou pela chave de API de cada conta (header x-api-key).
@@ -60,16 +72,17 @@ const cookieToken = (req) => /(?:^|;\s*)sid=([a-f0-9]+)/.exec(req.headers.cookie
 
 // Limite de tentativas: 5 erros por IP a cada 15 min; 30 erros no total trava o login por 15 min
 const JANELA = 15 * 60_000;
-const falhas = new Map();
+// Cada tentativa é registrada antes de conferir a senha (senão várias ao mesmo tempo passam todas) e sai se der certo.
+const falhas = new Map(); // ip -> [{ t }]
 let falhasGlobais = [];
 const ipDe = (req) => req.get('cf-connecting-ip') || req.ip;
 function tentativas(ip) {
   const agora = Date.now();
-  falhasGlobais = falhasGlobais.filter((t) => agora - t < JANELA);
-  const lista = (falhas.get(ip) || []).filter((t) => agora - t < JANELA);
+  falhasGlobais = falhasGlobais.filter((x) => agora - x.t < JANELA);
+  const lista = (falhas.get(ip) || []).filter((x) => agora - x.t < JANELA);
   falhas.set(ip, lista);
-  if (falhasGlobais.length >= 30) return { bloqueado: true, ate: falhasGlobais[0] + JANELA };
-  if (lista.length >= 5) return { bloqueado: true, ate: lista[0] + JANELA };
+  if (falhasGlobais.length >= 30) return { bloqueado: true, ate: falhasGlobais[0].t + JANELA };
+  if (lista.length >= 5) return { bloqueado: true, ate: lista[0].t + JANELA };
   return { bloqueado: false, restantes: 5 - lista.length };
 }
 // Cadastro: no máximo 3 contas novas por IP por hora
@@ -118,17 +131,20 @@ app.post('/login', async (req, res) => {
   if (t.bloqueado) {
     return res.status(429).json({ erro: `muitas tentativas erradas, tente de novo em ${Math.ceil((t.ate - Date.now()) / 60_000)} min` });
   }
-  const u = await contas.porLogin(req.body.user).catch(() => null);
-  const okSenha = !!u && await contas.conferirSenha(req.body.pass, u.senha_hash);
+  const { user, pass, codigo } = req.body || {};
+  const esta = { t: Date.now() };
+  falhas.get(ip).push(esta);
+  falhasGlobais.push(esta);
+  const u = await contas.porLogin(user).catch(() => null);
+  const okSenha = !!u && await contas.conferirSenha(pass, u.senha_hash).catch(() => false);
   const principal = !!u && !!APP_USER && u.login === APP_USER.toLowerCase();
-  const okTotp = !TOTP_SECRET || !principal || verificarTotp(TOTP_SECRET, req.body.codigo);
+  const okTotp = !TOTP_SECRET || !principal || verificarTotp(TOTP_SECRET, codigo);
   if (okSenha && okTotp) {
     falhas.delete(ip);
+    falhasGlobais = falhasGlobais.filter((x) => x !== esta);
     abrirSessao(res, req, u.id);
     return res.json({ ok: true });
   }
-  falhas.get(ip).push(Date.now());
-  falhasGlobais.push(Date.now());
   console.warn(`login falhou (ip ${ip})`);
   const r = tentativas(ip);
   const qual = okSenha ? 'código 2FA inválido' : 'usuário ou senha inválidos';
@@ -141,16 +157,18 @@ app.post('/cadastro', async (req, res) => {
   if (!CADASTRO_ABERTO) return res.status(403).json({ erro: 'cadastro fechado' });
   if (CODIGO_CONVITE && !safeEq(req.body.convite, CODIGO_CONVITE)) return res.status(403).json({ erro: 'código de convite inválido' });
   const ip = ipDe(req);
-  const recentes = (cadastrosPorIp.get(ip) || []).filter((t) => Date.now() - t < 3_600_000);
+  const recentes = (cadastrosPorIp.get(ip) || []).filter((x) => Date.now() - x.t < 3_600_000);
   if (recentes.length >= 3) return res.status(429).json({ erro: 'muitos cadastros deste endereço; tente mais tarde' });
+  // reserva a vez antes de criar; se não der certo, devolve
+  const este = { t: Date.now() };
+  cadastrosPorIp.set(ip, [...recentes, este]);
   try {
-    if (await contas.totalContas() >= MAX_CONTAS) return res.status(403).json({ erro: `limite de ${MAX_CONTAS} contas atingido` });
-    const { usuario, chave } = await contas.criarConta(req.body.user, req.body.pass);
-    cadastrosPorIp.set(ip, [...recentes, Date.now()]);
+    const { usuario, chave } = await contas.criarConta(req.body.user, req.body.pass, MAX_CONTAS);
     console.log(`conta nova: ${usuario.login} (${usuario.schema})`);
     abrirSessao(res, req, usuario.id);
     res.json({ ok: true, login: usuario.login, chaveApi: chave });
   } catch (e) {
+    cadastrosPorIp.set(ip, (cadastrosPorIp.get(ip) || []).filter((x) => x !== este));
     res.status(e.status || 500).json({ erro: e.message });
   }
 });
@@ -517,14 +535,19 @@ async function historicoDoCelular(chave, jids) {
   return buscarNoCelular(jids).catch(() => 'erro');
 }
 
+// Só estes abrem no navegador. O resto (HTML, SVG, PDF...) veio de outra pessoa e poderia rodar código dentro do painel: vira download
+const MIDIA_SEGURA = /^(image\/(jpeg|png|webp|gif)|(audio|video)\/[\w.+-]+)(;\s*codecs=[\w.," +-]+)?$/i;
 // Baixa a mídia de uma mensagem (imagem, áudio, vídeo, documento, figurinha)
 app.get('/api/media', auth, precisaConexao, async (req, res) => {
   const r = await q('select raw from zap.messages where chat_jid = $1 and id = $2', [req.query.chat, req.query.id]);
   if (!r.rows[0]) return res.status(404).json({ erro: 'mensagem não encontrada' });
   try {
     const { buffer, mimetype, filename } = await baixarMidia(r.rows[0].raw);
-    res.setHeader('Content-Type', mimetype);
-    if (filename) res.setHeader('Content-Disposition', "inline; filename*=UTF-8''" + encodeURIComponent(filename));
+    const segura = MIDIA_SEGURA.test(mimetype);
+    res.setHeader('Content-Type', segura ? mimetype : 'application/octet-stream');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Content-Security-Policy', 'sandbox');
+    res.setHeader('Content-Disposition', (segura ? 'inline' : 'attachment') + (filename ? "; filename*=UTF-8''" + encodeURIComponent(filename) : ''));
     res.setHeader('Cache-Control', 'private, max-age=3600');
     res.send(buffer);
   } catch (e) {

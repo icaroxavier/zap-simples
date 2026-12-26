@@ -114,7 +114,7 @@ if (!MODO_TESTE) setInterval(async () => {
       console.log('a outra instância parou de responder; assumindo a sessão');
       emEspera = false;
       await marcarDona();
-      conectarTodas().catch((e) => console.error('falha ao assumir:', e.message));
+      conectarTodas();
     }
   } catch (e) { console.error('batida da sessão falhou:', e.message); }
 }, BATIDA_MS).unref();
@@ -129,10 +129,18 @@ export function instanciaDe(u) {
   return c;
 }
 // Conecta todas as contas que já leram o QR alguma vez (as outras conectam quando a pessoa abre o painel)
-export async function conectarTodas() {
-  for (const u of await todas()) {
-    const c = instanciaDe(u);
-    if (await temSessao(c.q)) c.conectar().catch((e) => console.error(`[${u.login}] falha ao conectar:`, e.message));
+// Se o banco falhar no meio, repete até dar: conectar de novo quem já está conectado não faz nada.
+export async function conectarTodas(vez = 0) {
+  if (encerrando) return;
+  try {
+    for (const u of await todas()) {
+      const c = instanciaDe(u);
+      if (await temSessao(c.q)) c.conectar().catch(() => {}); // se falhar, a própria conta agenda outra tentativa
+    }
+  } catch (e) {
+    const ms = Math.min(60_000, 2_000 * 2 ** vez);
+    console.error(`falha ao conectar as contas (tento de novo em ${ms / 1000} s):`, e.message);
+    setTimeout(conectarTodas, ms, Math.min(vez + 1, 5));
   }
 }
 // O WhatsApp da conta principal (schema zap) está conectado agora? (usado pelo /healthz/whatsapp)
@@ -235,22 +243,32 @@ async function salvarContatos(contatos) {
   await salvarLidMaps(contatos.map((c) => ({ lid: c.lid || (isLidUser(c.id) ? c.id : null), pn: c.phoneNumber })));
 }
 
-async function salvarChats(chats, { absoluto = false } = {}) {
+// syncType: de qual histórico veio (0 = inicial, 6 = mensagens antigas pedidas ao celular; sem ele = conversa nova)
+async function salvarChats(chats, { syncType } = {}) {
+  // hasOwn: o protobuf devolve um padrão (0) quando o WhatsApp não mandou a contagem, e isso não pode zerar a nossa.
+  // Só no histórico inicial, que é o retrato completo, faltar quer dizer zero. O pedido de antigas nunca mexe.
+  const naoLidas = (c) => (syncType === 6 ? null
+    : Object.hasOwn(c, 'unreadCount') && typeof c.unreadCount === 'number' ? Math.max(c.unreadCount, 0)
+    : syncType === 0 ? 0 : null);
   const rows = chats.filter((c) => c?.id && !ignorarChat(c.id)).map((c) => ({
     jid: jidNormalizedUser(c.id),
     name: c.name || c.subject || null,
     is_group: isJidGroup(c.id),
-    unread: absoluto && typeof c.unreadCount === 'number' ? Math.max(c.unreadCount, 0) : null,
+    unread: naoLidas(c),
     last_ts: c.conversationTimestamp ? toNumber(c.conversationTimestamp) : null,
   }));
-  await upsertMany('chats', ['jid', 'name', 'is_group', 'unread', 'last_ts'], rows.map((r) => ({ ...r, unread: r.unread ?? 0 })), 'jid', [
-    'name = coalesce(excluded.name, chats.name)', 'is_group = excluded.is_group',
-    absoluto ? 'unread = excluded.unread' : 'unread = chats.unread',
-    'last_ts = greatest(chats.last_ts, excluded.last_ts)', 'updated_at = now()',
-  ]);
+  for (const comContagem of [true, false]) {
+    const parte = rows.filter((r) => (r.unread != null) === comContagem).map((r) => ({ ...r, unread: r.unread ?? 0 }));
+    await upsertMany('chats', ['jid', 'name', 'is_group', 'unread', 'last_ts'], parte, 'jid', [
+      'name = coalesce(excluded.name, chats.name)', 'is_group = excluded.is_group',
+      // o histórico chega aos poucos, por minutos: se já entrou mensagem mais nova aqui, a contagem dele está velha
+      ...(comContagem ? ['unread = case when coalesce(chats.last_ts, 0) <= coalesce(excluded.last_ts, 0) then excluded.unread else chats.unread end'] : []),
+      'last_ts = greatest(chats.last_ts, excluded.last_ts)', 'updated_at = now()',
+    ]);
+  }
   for (const r of rows) marcar(r.jid);
   // hasOwn: o protobuf devolve um padrão quando o WhatsApp não mandou o campo
-  for (const c of chats) if (absoluto && c?.id && Object.hasOwn(c, 'archived') && typeof c.archived === 'boolean') await salvarArquivada(c.id, c.archived);
+  for (const c of chats) if (c?.id && Object.hasOwn(c, 'archived') && typeof c.archived === 'boolean') await salvarArquivada(c.id, c.archived);
 }
 
 // Arquivou ou desarquivou. Vale para os dois ids da pessoa (telefone e LID)
@@ -300,6 +318,7 @@ let totalMemoria = 0;
 function guardarNaMemoria(r) {
   let m = memoria.get(r.chat_jid);
   if (!m) memoria.set(r.chat_jid, (m = new Map()));
+  if (m.get(r.id)?.corrigida) return; // entregue de novo: vale a versão apagada ou editada
   if (!m.has(r.id)) totalMemoria++;
   m.set(r.id, r);
   if (m.size > MAX_POR_CHAT) { m.delete(m.keys().next().value); totalMemoria--; } // descarta a mais antiga que entrou
@@ -323,14 +342,22 @@ function avisarHistorico(chats) {
   }
 }
 
+// Mensagem apagada ou editada: o original salvo (raw) ganha uma marca, para nunca voltar à tela.
+// raw é um objeto JSON em texto: a marca entra antes da última chave.
+const MARCADA = `like '%"_corrigida":%'`;
+const marcaDaCorrecao = (c) => `,"_corrigida":${JSON.stringify(c)}}`;
+const comMarca = (raw, marca) => raw.slice(0, -1) + marca;
+
 const linhaDe = (m, info, chat) => ({
   chat_jid: chat, id: m.key.id, from_me: !!m.key.fromMe,
   sender_jid: m.key.fromMe ? wa.me : jidNormalizedUser(m.key.participant || m.key.remoteJid),
-  push_name: m.pushName || null, ts: ts(m), type: info.tipo, body: info.texto,
+  push_name: m.pushName || null, ts: ts(m),
+  type: m._corrigida?.apagada ? 'revoked' : info.tipo, body: m._corrigida ? m._corrigida.texto ?? '' : info.texto,
   raw: JSON.stringify(m, semMiniatura),
 });
 
-async function salvarMensagens(msgs, { novas = false, usarMemoria = true } = {}) {
+// novas: chegaram agora. perdidas: chegaram enquanto o servidor estava desconectado. As duas contam como não lidas.
+async function salvarMensagens(msgs, { novas = false, perdidas = false, usarMemoria = true } = {}) {
   const rows = [], pares = [], nomes = [], revogadas = [], editadas = [];
   for (const m of msgs) {
     const chat = m.key?.remoteJid && jidNormalizedUser(m.key.remoteJid);
@@ -358,29 +385,49 @@ async function salvarMensagens(msgs, { novas = false, usarMemoria = true } = {})
   // guarda no banco só as conversas em cache; o resto vai para a memória
   const chatsDoLote = [...new Set([...rows.map((r) => r.chat_jid), ...revogadas.map((x) => x.chat), ...editadas.map((x) => x.chat)])];
   const conhecidos = chatsDoLote.length
-    ? (await q('select jid, cached, last_ts from zap.chats where jid = any($1)', [chatsDoLote])).rows : [];
+    ? (await q('select jid, cached, last_ts, last_key from zap.chats where jid = any($1)', [chatsDoLote])).rows : [];
   const emCache = new Set(conhecidos.filter((x) => x.cached).map((x) => x.jid));
   const tsAntes = new Map(conhecidos.map((x) => [x.jid, Number(x.last_ts || 0)]));
+  // não lidas: cada mensagem recebida conta uma vez, mesmo que o WhatsApp entregue de novo
+  const naoLidas = new Map();
+  if (novas || perdidas) {
+    const chaveDe = (r) => r.chat_jid + '\u0000' + r.id;
+    const recebidas = rows.filter((r) => !r.from_me && r.type !== 'gp2' && (novas || r.ts >= (tsAntes.get(r.chat_jid) || 0)));
+    const vistas = new Set(conhecidos.map((x) => chaveDe({ chat_jid: x.jid, id: x.last_key })));
+    const noBanco = recebidas.filter((r) => emCache.has(r.chat_jid));
+    if (noBanco.length) {
+      const ja = await q('select chat_jid, id from zap.messages where chat_jid = any($1) and id = any($2)', [[...emCache], noBanco.map((r) => r.id)]);
+      ja.rows.forEach((x) => vistas.add(chaveDe(x)));
+    }
+    for (const r of recebidas) {
+      const k = chaveDe(r);
+      if (vistas.has(k) || memoria.get(r.chat_jid)?.has(r.id)) continue;
+      vistas.add(k);
+      naoLidas.set(r.chat_jid, (naoLidas.get(r.chat_jid) || 0) + 1);
+    }
+  }
   await upsertMensagens(rows.filter((r) => emCache.has(r.chat_jid)));
   if (usarMemoria) rows.filter((r) => !emCache.has(r.chat_jid)).forEach(guardarNaMemoria);
 
   // última mensagem de cada conversa: mantém prévia e "âncora" sempre atualizadas
+  // (a mesma mensagem entregue de novo não desfaz uma apagada ou editada)
+  const nova = `coalesce(chats.last_ts, 0) <= $3
+    and not (chats.last_key is not distinct from $7 and (chats.last_type is not distinct from 'revoked' or coalesce(chats.last_raw, '') ${MARCADA}))`;
   const ultimas = new Map();
   for (const r of rows) if (!ultimas.has(r.chat_jid) || ultimas.get(r.chat_jid).ts <= r.ts) ultimas.set(r.chat_jid, r);
   for (const r of ultimas.values()) {
-    const naoLida = novas && !r.from_me && r.type !== 'gp2' ? 1 : 0;
     await q(
       `insert into zap.chats (jid, is_group, last_ts, last_preview, last_type, last_from_me, last_key, last_raw, unread)
        values ($1, $2, $3, $4, $5, $6, $7, $8, $9)
        on conflict (jid) do update set
          unread = chats.unread + $9,
-         last_preview = case when coalesce(chats.last_ts, 0) <= $3 then $4 else chats.last_preview end,
-         last_type    = case when coalesce(chats.last_ts, 0) <= $3 then $5 else chats.last_type end,
-         last_from_me = case when coalesce(chats.last_ts, 0) <= $3 then $6 else chats.last_from_me end,
-         last_key     = case when coalesce(chats.last_ts, 0) <= $3 then $7 else chats.last_key end,
-         last_raw     = case when coalesce(chats.last_ts, 0) <= $3 then $8 else chats.last_raw end,
+         last_preview = case when ${nova} then $4 else chats.last_preview end,
+         last_type    = case when ${nova} then $5 else chats.last_type end,
+         last_from_me = case when ${nova} then $6 else chats.last_from_me end,
+         last_key     = case when ${nova} then $7 else chats.last_key end,
+         last_raw     = case when ${nova} then $8 else chats.last_raw end,
          last_ts = greatest(chats.last_ts, $3), updated_at = now()`,
-      [r.chat_jid, isJidGroup(r.chat_jid), r.ts, previa(r.type, r.body), r.type, r.from_me, r.id, r.raw, naoLida],
+      [r.chat_jid, isJidGroup(r.chat_jid), r.ts, previa(r.type, r.body), r.type, r.from_me, r.id, r.raw, naoLidas.get(r.chat_jid) || 0],
     );
     if (isJidGroup(r.chat_jid)) garantirNomeGrupo(r.chat_jid);
     const antes = tsAntes.get(r.chat_jid) || 0;
@@ -393,17 +440,20 @@ async function salvarMensagens(msgs, { novas = false, usarMemoria = true } = {})
 
   // apagadas / editadas: atualiza banco, memória e a prévia (se for a última mensagem)
   for (const { chat, id } of revogadas) {
-    await q("update zap.messages set type = 'revoked', body = '' where chat_jid = $1 and id = $2", [chat, id]);
+    const marca = marcaDaCorrecao({ apagada: true });
+    await q("update zap.messages set type = 'revoked', body = '', raw = left(raw, -1) || $3 where chat_jid = $1 and id = $2", [chat, id, marca]);
     const mem = memoria.get(chat)?.get(id);
-    if (mem) Object.assign(mem, { type: 'revoked', body: '' });
-    await q("update zap.chats set last_preview = '[mensagem apagada]', last_type = 'revoked' where jid = $1 and last_key = $2", [chat, id]);
+    if (mem) Object.assign(mem, { type: 'revoked', body: '', raw: comMarca(mem.raw, marca), corrigida: true });
+    await q("update zap.chats set last_preview = '[mensagem apagada]', last_type = 'revoked', last_raw = left(last_raw, -1) || $3 where jid = $1 and last_key = $2", [chat, id, marca]);
     marcar(chat, 'edicao');
   }
   for (const { chat, id, texto } of editadas) {
-    await q('update zap.messages set body = $3 where chat_jid = $1 and id = $2', [chat, id, texto]);
+    const marca = marcaDaCorrecao({ texto });
+    await q("update zap.messages set body = $3, raw = left(raw, -1) || $4 where chat_jid = $1 and id = $2 and type <> 'revoked'", [chat, id, texto, marca]);
     const mem = memoria.get(chat)?.get(id);
-    if (mem) mem.body = texto;
-    await q("update zap.chats set last_preview = left($3, 80) where jid = $1 and last_key = $2 and last_type = 'chat'", [chat, id, texto]);
+    if (mem && mem.type !== 'revoked') Object.assign(mem, { body: texto, raw: comMarca(mem.raw, marca), corrigida: true });
+    await q(`update zap.chats set last_raw = left(last_raw, -1) || $4, last_preview = case when last_type = 'chat' then left($3, 80) else last_preview end
+      where jid = $1 and last_key = $2 and last_type is distinct from 'revoked'`, [chat, id, texto, marca]);
     marcar(chat, 'edicao');
   }
   return rows.length;
@@ -421,13 +471,17 @@ async function ativarCache(jids) {
     if (mem) { paraGravar.push(...mem.values()); totalMemoria -= mem.size; memoria.delete(jid); }
   }
   // a última mensagem (guardada no índice) também entra, para a conversa não começar vazia
-  const ult = await q('select jid, last_raw from zap.chats where jid = any($1) and last_raw is not null', [jids]);
+  // (sem trocar a que já está salva, que pode ter sido apagada ou editada depois)
+  const ultimas = [];
+  const ult = await q('select jid, last_raw, last_type from zap.chats where jid = any($1) and last_raw is not null', [jids]);
   for (const row of ult.rows) {
     const m = JSON.parse(row.last_raw, BufferJSON.reviver);
     const info = infoMensagem(m);
-    if (info) paraGravar.push(linhaDe(m, info, row.jid));
+    if (row.last_type === 'revoked') m._corrigida = { apagada: true };
+    if (info) ultimas.push(linhaDe(m, info, row.jid));
   }
   await upsertMensagens(paraGravar);
+  await upsertMensagens(ultimas, { trocar: false });
   jids.forEach((j) => ativadas.add(j));
   return r.rowCount;
 }
@@ -471,7 +525,7 @@ async function buscarNoCelular(jids, ms = 10_000) {
 }
 
 // mensagens têm chave composta (conversa + id)
-async function upsertMensagens(rows) {
+async function upsertMensagens(rows, { trocar = true } = {}) {
   rows = dedupe(rows, ['chat_jid', 'id']);
   if (!rows.length) return;
   for (let i = 0; i < rows.length; i += 200) {
@@ -481,8 +535,9 @@ async function upsertMensagens(rows) {
     const values = bloco.map((r) => '(' + cols.map((c) => { params.push(r[c] ?? null); return '$' + params.length; }).join(',') + ')');
     await q(
       `insert into zap.messages (${cols.join(',')}) values ${values.join(',')}
-       on conflict (chat_jid, id) do update set type = excluded.type, body = excluded.body, raw = excluded.raw,
-         push_name = coalesce(excluded.push_name, messages.push_name)`, params);
+       on conflict (chat_jid, id) ${trocar ? `do update set type = excluded.type, body = excluded.body, raw = excluded.raw,
+         push_name = coalesce(excluded.push_name, messages.push_name)
+         where messages.type <> 'revoked' and coalesce(messages.raw, '') not ${MARCADA}` : 'do nothing'}`, params);
   }
 }
 
@@ -527,20 +582,51 @@ let substituicoes = 0; // quantas vezes outra instância tomou a sessão em segu
 // Desliga a conexão sem reconectar (o Render manda SIGTERM na instância antiga durante o deploy)
 async function encerrar() {
   desligada = true;
+  clearTimeout(timerReconexao);
   try { wa.sock?.end(undefined); } catch {}
   wa.state = 'encerrado';
 }
 
-
+// Uma conexão por vez: duas na mesma sessão se derrubam. `viva` = conexão aberta e ainda não encerrada;
+// `conectando` = abertura em andamento, compartilhada por quem chamar nesse meio-tempo.
+let viva = null, conectando = null, timerReconexao;
+const esperaDaVez = () => Math.min(30_000, 2_000 * 2 ** Math.min(tentativas++, 4));
+function agendarConexao(ms) {
+  clearTimeout(timerReconexao);
+  if (encerrando || emEspera || desligada) return;
+  timerReconexao = setTimeout(() => conectar().catch(() => {}), ms);
+}
 async function conectar() {
   if (encerrando || emEspera || desligada) return;
   if (MODO_TESTE && schema === 'zap') { wa.state = 'desligada (MODO_TESTE)'; return; }
-  if (!souDona) await marcarDona(); // subiu agora (ou assumiu): passa a ser a dona
-  const { state, saveCreds } = await usePgAuthState(q);
-  const { version } = await fetchLatestBaileysVersion().catch(() => ({ version: undefined }));
+  if (viva) return viva;
+  if (conectando) return conectando;
+  clearTimeout(timerReconexao);
+  if (wa.state === 'parado') wa.state = 'iniciando';
+  conectando = abrirConexao().catch((e) => {
+    // ex.: banco fora do ar por um instante. Nunca desiste: tenta de novo, esperando cada vez mais
+    const ms = esperaDaVez();
+    console.error(`[${login}]`, `falha ao conectar: ${e.message}; tento de novo em ${ms / 1000} s`);
+    if (!desligada && !wa.state.startsWith('desconectado')) wa.state = 'reconectando';
+    agendarConexao(ms);
+    throw e;
+  }).finally(() => { conectando = null; });
+  return conectando;
+}
+// Falha se demorar demais: uma consulta pendurada não pode travar as próximas tentativas
+function comPrazo(ms, oque, promessa) {
+  let t;
+  return Promise.race([promessa, new Promise((_, rej) => { t = setTimeout(() => rej(new Error(oque + ' demorou demais')), ms); })])
+    .finally(() => clearTimeout(t));
+}
+async function abrirConexao() {
+  if (!souDona) await comPrazo(30_000, 'o banco', marcarDona()); // subiu agora (ou assumiu): passa a ser a dona
+  const { state, saveCreds } = await comPrazo(30_000, 'o banco', usePgAuthState(q));
+  const { version } = await comPrazo(10_000, 'a versão', fetchLatestBaileysVersion()).catch(() => ({}));
+  if (encerrando || emEspera || desligada) return; // desligou enquanto preparava
 
   const sock = makeWASocket({
-    version,
+    ...(version && { version }), // sem ela, vale a que vem no Baileys
     auth: { creds: state.creds, keys: makeCacheableSignalKeyStore(state.keys, logger) },
     logger,
     browser: Browsers.windows('Zap Simples'),
@@ -551,11 +637,13 @@ async function conectar() {
       return r.rows[0] ? JSON.parse(r.rows[0].raw, BufferJSON.reviver).message : undefined;
     },
   });
-  wa.sock = sock;
+  wa.sock = viva = sock;
 
   sock.ev.on('creds.update', () => saveCreds().catch((e) => console.error(`[${login}]`, 'erro ao salvar sessão:', e.message)));
 
   sock.ev.on('connection.update', async (u) => {
+    if (wa.sock !== sock) return; // aviso de uma conexão antiga: não mexe na atual
+    if (u.connection === 'close') viva = null;
     if (u.qr) {
       wa.state = 'aguardando_qr';
       wa.qr = await QRCode.toDataURL(u.qr);
@@ -589,11 +677,12 @@ async function conectar() {
       const durou = conectadoEm ? Math.round((Date.now() - conectadoEm) / 60_000) : 0;
       conectadoEm = 0;
       console.warn(`[${login}]`, `conexão caiu (código ${code ?? '?'}: ${u.lastDisconnect?.error?.message || 'sem detalhe'}) depois de ${durou} min`);
-      let espera = Math.min(30_000, 2_000 * 2 ** Math.min(tentativas++, 4));
+      let espera = esperaDaVez();
       if (code === DisconnectReason.loggedOut) {
         console.warn(`[${login}]`, 'Aparelho desconectado no celular: apagando sessão e gerando novo QR');
         wa.state = 'desconectado: aparelho removido no celular';
-        await limparSessao(q);
+        // se não der, a próxima conexão é recusada de novo e volta para cá
+        await limparSessao(q).catch((e) => console.error(`[${login}]`, 'não deu para apagar a sessão:', e.message));
       } else if (code === DisconnectReason.connectionReplaced) {
         // outra instância abriu a mesma sessão. Se ela é a dona registrada (ex.: a versão nova de um deploy),
         // esta fica em espera e não reconecta.
@@ -613,7 +702,7 @@ async function conectar() {
       } else {
         wa.state = 'reconectando';
       }
-      setTimeout(() => conectar().catch((e) => console.error(`[${login}]`, 'falha ao reconectar:', e.message)), espera);
+      agendarConexao(espera);
     }
   });
 
@@ -621,7 +710,7 @@ async function conectar() {
     enfileirar('histórico', async () => {
       if (lidPnMappings?.length) await salvarLidMaps(lidPnMappings);
       if (contacts?.length) await salvarContatos(contacts);
-      if (chats?.length) await salvarChats(chats, { absoluto: true });
+      if (chats?.length) await salvarChats(chats, { syncType });
       // sincronização inicial: só atualiza a lista de conversas/prévias; sob demanda (6): guarda (a conversa foi aberta)
       const n = await salvarMensagens(messages || [], { usarMemoria: false });
       // 0 = histórico inicial (INITIAL_BOOTSTRAP), já gravado. As arquivadas vêm depois, com as conversas já no banco
@@ -634,7 +723,7 @@ async function conectar() {
   sock.ev.on('lid-mapping.update', (m) => enfileirar('lid', () => salvarLidMaps([m])));
   sock.ev.on('contacts.upsert', (c) => enfileirar('contatos', () => salvarContatos(c)));
   sock.ev.on('contacts.update', (c) => enfileirar('contatos', () => salvarContatos(c)));
-  sock.ev.on('chats.upsert', (c) => enfileirar('conversas', () => salvarChats(c, { absoluto: true })));
+  sock.ev.on('chats.upsert', (c) => enfileirar('conversas', () => salvarChats(c)));
   sock.ev.on('chats.update', (ups) => { const antigas = relendo; return enfileirar('conversas', async () => {
     for (const u of ups) {
       if (antigas) delete u.unreadCount;
@@ -653,7 +742,7 @@ async function conectar() {
     }
   }));
   sock.ev.on('messages.upsert', ({ messages, type }) =>
-    enfileirar('mensagens', () => salvarMensagens(messages, { novas: type === 'notify' })));
+    enfileirar('mensagens', () => salvarMensagens(messages, { novas: type === 'notify', perdidas: type === 'append' })));
 
   return sock;
 }
@@ -710,9 +799,7 @@ async function baixarMidia(raw) {
 
 // Começa a conectar se ainda não começou (ex.: conta nova abrindo o painel para ler o QR)
 function garantir() {
-  if (wa.state !== 'parado' || encerrando || emEspera || desligada) return;
-  wa.state = 'iniciando';
-  conectar().catch((e) => { wa.state = 'erro: ' + e.message; });
+  if (wa.state === 'parado') conectar().catch(() => {});
 }
 
 return { id, login, schema, q, wa, conectar, garantir, encerrar, ativarCache, buscarNoCelular, enviarConteudo, telefoneDe, baixarMidia, ficarOffline, cursor, novidadesDesde, esperarNovidade, lerArquivadasEm };

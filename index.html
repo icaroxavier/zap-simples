@@ -78,12 +78,11 @@
   #telaQr { margin: auto; padding: 16px; text-align: center; }
   #telaQr b { font-size: 18px; }
   #telaQr img { display: block; margin: 14px auto 0; max-width: 100%; }
-  #verQr { display: none; }
   .voltar { display: none; font-size: 18px; }
+  @media (min-width: 761px) { #verQr.soCelular { display: none; } } /* sem conversa aberta, o QR já está na tela */
   @media (max-width: 760px) {
     #app { grid-template-columns: minmax(0, 1fr); }
     #lado { border: 0; }
-    #verQr { display: inline-block; }
     #app.aberto #lado, #app:not(.aberto) #main { display: none; }
     .voltar { display: inline; }
   }
@@ -230,6 +229,7 @@ function painelConta() {
 let conectado = false, faixa = null; // faixa: null ou { titulo, texto, leve, qr }
 function mostrarFaixa(f) {
   faixa = f;
+  if (!f?.qr && !aberta) $('app').classList.remove('aberto'); // estava vendo o QR no celular e ele não vale mais: volta para a lista
   $('faixa').classList.toggle('h', !f);
   $('app').classList.toggle('fora', !!f && !f.conectado);
   $('btnEnviar').disabled = !!f && !f.conectado;
@@ -243,7 +243,7 @@ function mostrarFaixa(f) {
   // só mexe se mudou, para o leitor de tela não repetir o aviso
   if ($('faixaTitulo').textContent !== f.titulo) $('faixaTitulo').textContent = f.titulo;
   if ($('faixaTexto').textContent !== texto) $('faixaTexto').textContent = texto;
-  $('verQr').classList.toggle('h', !f.qr);
+  $('verQr').classList.toggle('h', !f.qr); $('verQr').classList.toggle('soCelular', !aberta);
   $('verQr').textContent = $('app').classList.contains('aberto') && !aberta ? 'Ver conversas' : 'Ver QR';
 }
 const faixaDoEstado = (s, sincronizando) => s === 'conectado'
@@ -251,7 +251,7 @@ const faixaDoEstado = (s, sincronizando) => s === 'conectado'
   : s === 'aguardando_qr' ? { titulo: 'WhatsApp DESCONECTADO', texto: 'Mensagens novas não estão chegando. Leia o QR para reconectar.', qr: true }
   : ['parado', 'iniciando', 'reconectando'].includes(s) ? { titulo: 'Conectando ao WhatsApp…', texto: 'As mensagens podem estar desatualizadas.', leve: true }
   : { titulo: 'WhatsApp DESCONECTADO', texto: 'Mensagens novas não estão chegando (' + s + ').' };
-// no celular o QR fica na outra tela
+// o QR fica no lugar da conversa (no celular, na outra tela)
 function alternarQr() {
   const vendo = $('app').classList.contains('aberto') && !aberta;
   if (aberta) fecharConversa();
@@ -265,7 +265,6 @@ async function status() {
     if (s.login) $('quem').textContent = s.login;
     conectado = s.state === 'conectado';
     $('estado').textContent = '';
-    if (conectado && !aberta) $('app').classList.remove('aberto'); // estava vendo o QR no celular
     mostrarFaixa(faixaDoEstado(s.state, s.sincronizando));
     somenteLeitura = !!s.somenteLeitura;
     $('comp').classList.toggle('h', somenteLeitura);
@@ -368,7 +367,7 @@ function abrir(c) {
   $('titulo').textContent = c.nome || '?';
   $('msgs').innerHTML = ''; $('perfil').classList.add('h'); $('perfil').innerHTML = '';
   $('btnPerfil').classList.toggle('h', !c.id);
-  $('conf').classList.add('h'); $('texto').value = '';
+  cancelarEnvio(); $('texto').value = '';
   document.querySelectorAll('.chat.on').forEach((x) => x.classList.remove('on'));
   document.querySelector(`.chat[data-id="${CSS.escape(c.id || '')}"]`)?.classList.add('on');
   if (pronta) {
@@ -376,18 +375,28 @@ function abrir(c) {
     pronta.soltarAntigas?.(); // saiu da conversa com o pedido de antigas no meio
     if (pronta.suja) { const s = pronta.suja; pronta.suja = null; atualizarConversa(s); }
   } else if (c.id) lerMsgs();
+  medirFim();
+  if (faixa) mostrarFaixa(faixa); // o botão do QR muda com a conversa aberta
 }
-function fecharConversa() { guardarAberta(); aberta = null; $('app').classList.remove('aberto'); $('conversa').classList.add('h'); status(); }
+function fecharConversa() { guardarAberta(); cancelarEnvio(); aberta = null; $('app').classList.remove('aberto'); $('conversa').classList.add('h'); status(); }
+
+// Quem está no fim da conversa continua no fim quando a área encolhe (faixa, confirmação, texto de várias linhas)
+let noFim = true, alturaVista = 0;
+const medirFim = () => { const b = $('msgs'); alturaVista = b.clientHeight; noFim = b.scrollHeight - b.scrollTop - b.clientHeight < 80; };
+const irAoFim = () => { const b = $('msgs'); b.scrollTop = b.scrollHeight; alturaVista = b.clientHeight; noFim = true; };
+// se a altura acabou de mudar, a distância até o fim não diz se a pessoa subiu: quem resolve é o ResizeObserver
+$('msgs').onscroll = () => { if ($('msgs').clientHeight === alturaVista) medirFim(); };
+new ResizeObserver(() => { if (noFim) irAoFim(); else alturaVista = $('msgs').clientHeight; }).observe($('msgs'));
 
 // põe na tela as mensagens novas, no fim
 function acrescentar(c, itens) {
   const box = $('msgs'), novas = itens.filter((m) => !c.ids.has(m.id));
   if (!novas.length) return 0;
-  const noFim = box.scrollHeight - box.scrollTop - box.clientHeight < 80;
+  const estavaNoFim = noFim;
   novas.forEach((m) => { const x = desenhar(m, c.ultimoAutor, c.ultimoDia); c.ultimoAutor = x.autor; c.ultimoDia = x.dia; c.ids.set(m.id, x); box.append(...x.nos); });
   c.offset += novas.length;
   c.ultimoId = novas.at(-1).id; c.ultimaData = novas.at(-1).data;
-  if (noFim) box.scrollTop = box.scrollHeight;
+  if (estavaNoFim) irAoFim();
   return novas.length;
 }
 // A conversa aberta mudou. 'mensagem': pede só as que vieram depois da última. 'edicao': também confere a última página
@@ -444,7 +453,7 @@ async function lerMsgs(antigas = false) {
     c.primeiroDia = novas.length ? diaDe(novas[0].data) : c.primeiroDia;
     box.prepend(frag);
     c.offset = r.proximoOffset ?? c.offset + r.itens.length;
-    if (antigas) box.scrollTop = box.scrollHeight - alturaAntes; else box.scrollTop = box.scrollHeight;
+    if (antigas) { box.scrollTop = box.scrollHeight - alturaAntes; medirFim(); } else irAoFim();
     // topo da conversa: botão para buscar mais antigas, ou aviso de início/problema
     if (r.temMais) box.prepend(el('button', { className: 'btn2 maisAntigas', textContent: 'Mais antigas', style: 'align-self:center', onclick: () => lerMsgs(true) }));
     const av = r.aviso || (r.historico === 'completo' ? 'Início da conversa' : !box.querySelector('.m') ? 'Sem mensagens' : '');
@@ -520,7 +529,7 @@ function menu(d, m) {
         for (const s of o.secoes || []) sel.append(el('optgroup', { label: s.titulo || '-' }, ...s.linhas.map((l) => el('option', { value: l.id, textContent: l.titulo + (l.descricao ? ' - ' + l.descricao : '') }))));
         sel.onchange = () => sel.value && confirmar({ menu: { chat: m.chat, id: m.id, escolha: { tipo: 'lista', id: sel.value } }, rotulo: sel.selectedOptions[0].textContent });
         op.append(sel);
-      } else if (o.tipo === 'link') op.append(el('a', { href: o.url, target: '_blank', rel: 'noopener', textContent: o.texto || o.url }));
+      } else if (o.tipo === 'link' && /^https?:\/\//i.test(o.url)) op.append(el('a', { href: o.url, target: '_blank', rel: 'noopener', textContent: o.texto || o.url }));
       else if (o.tipo === 'ligar') op.append(el('a', { href: 'tel:' + o.telefone, textContent: (o.texto || 'ligar') + ' ' + o.telefone }));
       else if (o.tipo === 'copiar') op.append(el('button', { textContent: (o.texto || 'copiar') + ': ' + o.codigo, onclick: () => navigator.clipboard?.writeText(o.codigo) }));
       else if (o.tipo === 'formulario') {
@@ -538,46 +547,59 @@ function menu(d, m) {
 }
 
 // ---------- Envio: sempre confere o destinatário real e pede confirmação ----------
-let pendente = null;
+// `pendente` é a confirmação na tela. `vez` muda quando ela deixa de valer (texto mudou, trocou de conversa):
+// uma resposta atrasada da anterior não mexe na tela atual.
+let pendente = null, vez = 0;
+function cancelarEnvio() { pendente = null; vez++; $('conf').classList.add('h'); }
 async function revisar() {
   const texto = $('texto').value.trim();
-  if (!texto || !aberta) return;
+  if (!texto || !aberta || aberta.enviando) return;
   confirmar({ texto });
 }
 async function confirmar(acao) {
-  if (somenteLeitura) return;
+  if (somenteLeitura || aberta.enviando) return;
+  const c = aberta, eu = ++vez;
+  pendente = { ...acao, conversa: c };
   const conf = $('conf');
   conf.classList.remove('h'); conf.replaceChildren(el('span', { className: 'ocupado', textContent: 'Conferindo destinatário…' }));
   try {
-    const qs = aberta.id ? 'id=' + encodeURIComponent(aberta.id) : 'numero=' + encodeURIComponent(aberta.numero);
+    const qs = c.id ? 'id=' + encodeURIComponent(c.id) : 'numero=' + encodeURIComponent(c.numero);
     const d = await api('/api/recipient?' + qs);
-    pendente = { ...acao, destino: d.id, telefone: d.telefone };
+    if (eu !== vez) return;
+    Object.assign(pendente, { destino: d.id, telefone: d.telefone });
     conf.innerHTML = '';
     conf.append(
       (acao.menu ? 'Responder "' + acao.rotulo + '"' : 'Enviar') + ' para ' + (d.nome || 'sem nome') + (d.grupo ? ' (grupo)' : d.telefone ? ' ' + d.telefone : '') + '? ',
       el('button', { className: 'btn', textContent: 'Confirmar', onclick: enviar }), ' ',
-      el('button', { className: 'btn2', textContent: 'Cancelar', onclick: () => { conf.classList.add('h'); pendente = null; } }));
-  } catch (e) { conf.textContent = e.message; }
+      el('button', { className: 'btn2', textContent: 'Cancelar', onclick: cancelarEnvio }));
+  } catch (e) { if (eu === vez) { pendente = null; conf.textContent = e.message; } }
 }
 async function enviar() {
-  const p = pendente; if (!p) return;
-  pendente = null;
-  const conf = $('conf');
+  const p = pendente; if (!p?.conversa || (!p.menu && !p.destino)) return;
+  const c = p.conversa, eu = vez, conf = $('conf');
+  pendente = null; c.enviando = true;
   conf.replaceChildren(el('span', { className: 'ocupado', textContent: 'Enviando…' }));
   try {
     if (p.menu) await api('/api/interact', { method: 'POST', body: JSON.stringify(p.menu) });
-    else { await api('/api/send', { method: 'POST', body: JSON.stringify({ id: p.destino, texto: p.texto }) }); $('texto').value = ''; }
-    conf.classList.add('h');
+    else await api('/api/send', { method: 'POST', body: JSON.stringify({ id: p.destino, texto: p.texto }) });
+    // só apaga o que foi enviado: a pessoa pode já estar escrevendo outra coisa, ou em outra conversa
+    if (!p.menu && c === aberta && $('texto').value.trim() === p.texto) $('texto').value = '';
+    if (eu === vez) conf.classList.add('h');
     // a mensagem enviada volta como novidade; só a conversa nova precisa ser lida pela primeira vez
-    if (aberta && !aberta.id) {
-      const c = aberta;
-      Object.assign(c, { id: p.destino, telefone: p.telefone }); $('btnPerfil').classList.remove('h');
-      setTimeout(() => { if (c === aberta && !c.offset) lerMsgs(); }, 800);
+    if (!c.id) {
+      Object.assign(c, { id: p.destino, telefone: p.telefone });
+      if (c === aberta) { $('btnPerfil').classList.remove('h'); setTimeout(() => { if (c === aberta && !c.offset) lerMsgs(); }, 800); }
     }
-  } catch (e) { conf.textContent = 'Erro: ' + e.message; }
+  } catch (e) {
+    if (eu === vez) conf.textContent = 'Erro: ' + e.message;
+    else alert('Não enviou para ' + (c.nome || '?') + ' (' + e.message + '): ' + (p.texto ?? p.rotulo)); // já saiu da conversa
+  } finally { c.enviando = false; }
 }
 $('texto').onkeydown = (e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); revisar(); } };
-$('texto').oninput = (e) => { e.target.style.height = 'auto'; e.target.style.height = e.target.scrollHeight + 'px'; };
+$('texto').oninput = (e) => {
+  if (pendente && !pendente.menu) cancelarEnvio(); // mudou o texto: a confirmação aberta era do anterior
+  e.target.style.height = 'auto'; e.target.style.height = e.target.scrollHeight + 'px';
+};
 
 // ---------- Dados do contato (texto compacto, uma linha por campo) ----------
 async function perfil() {

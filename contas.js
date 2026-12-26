@@ -73,16 +73,20 @@ export async function atualizarSchemas() {
 export const LOGIN_VALIDO = /^[a-z0-9_.-]{3,30}$/;
 
 // Cria a conta e o schema dela (tabelas iguais às do schema zap). Devolve { usuario, chave }.
-export async function criarConta(login, senha) {
+// `max`: limite de contas, conferido com a vez reservada no banco (dois cadastros juntos não passam do limite).
+export async function criarConta(login, senha, max = Infinity) {
   login = String(login || '').trim().toLowerCase();
   if (!LOGIN_VALIDO.test(login)) throw Object.assign(new Error('usuário: 3 a 30 letras minúsculas, números, ponto, _ ou -'), { status: 400 });
   if (String(senha || '').length < 8) throw Object.assign(new Error('a senha precisa ter pelo menos 8 caracteres'), { status: 400 });
-  const chave = novaChave();
+  const chave = novaChave(), hash = await hashSenha(senha);
   const cli = await pool.connect();
   try {
     await cli.query('begin');
+    await cli.query("select pg_advisory_xact_lock(hashtext('zap-simples:cadastro'))");
+    const total = (await cli.query('select count(*)::int as n from contas.usuarios')).rows[0].n;
+    if (total >= max) throw Object.assign(new Error(`limite de ${max} contas atingido`), { status: 403 });
     const r = await cli.query('insert into contas.usuarios (login, senha_hash, chave_hash) values ($1, $2, $3) on conflict (login) do nothing returning id',
-      [login, await hashSenha(senha), hashChave(chave)]);
+      [login, hash, hashChave(chave)]);
     if (!r.rows[0]) throw Object.assign(new Error('esse usuário já existe'), { status: 409 });
     const id = r.rows[0].id;
     const schema = `zap_u${id}`;

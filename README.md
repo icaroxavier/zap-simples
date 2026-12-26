@@ -74,7 +74,7 @@ Mande o header `x-api-key: <sua chave>` em todas as chamadas. Cada conta tem a s
 | Só as mensagens novas | `GET /api/messages?id=...&depois=<id da última que você tem>` |
 | Buscar contatos (quem conversou por último primeiro) | `GET /api/contacts?q=joao&limit=10&offset=0` |
 | Ler mensagens | `GET /api/messages?id=<id da conversa ou contato>&limit=20&offset=0` |
-| Baixar mídia | `GET /api/media?chat=...&id=...` (a URL já vem pronta em `midia.url`) |
+| Baixar mídia | `GET /api/media?chat=...&id=...` (a URL já vem pronta em `midia.url`; documentos saem como `application/octet-stream`, e o tipo real está em `midia.mimetype`) |
 | Dados do contato ou grupo | `GET /api/contact?id=...` ou `?numero=5511...` (produtos: `&produtos=10&cursor=...`, experimental) |
 | Conferir destinatário | `GET /api/recipient?id=...` ou `?numero=5511...` → nome e telefone real |
 | Enviar | `POST /api/send` com `{"id":"...","texto":"oi"}` ou `{"numero":"5511999999999","texto":"oi"}` |

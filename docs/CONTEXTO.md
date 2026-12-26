@@ -90,6 +90,10 @@ Variáveis de ambiente: `APP_USER`, `APP_PASS`, `API_KEY`, `DATABASE_URL`, `PORT
 
 ## Como as coisas funcionam (detalhes que não estão no README)
 
+- **Conexão**: `conectar()` pode ser chamado à vontade; só existe uma conexão por conta (`viva`/`conectando`). Toda falha agenda outra tentativa com espera crescente (até 30 s); nada fica parado esperando reinício.
+- **Apagadas e editadas**: o `raw` salvo ganha a marca `_corrigida` (`{apagada}` ou `{texto}`). Com ela, uma nova entrega ou o `last_raw` nunca traz o original de volta.
+- **Não lidas**: cada mensagem recebida conta uma vez, inclusive as que chegaram com o servidor fora (`append`). O histórico só troca a contagem se trouxer uma e não for mais velho que a conversa; o pedido de antigas (tipo 6) nunca mexe.
+- **Mídia**: só imagem (sem SVG), áudio e vídeo abrem no navegador; o resto sai como download, porque um HTML recebido rodaria dentro do painel.
 - **LID × telefone**: a mesma conversa pode existir como `@lid` e como `@s.whatsapp.net`. `jidsDaConversa()` junta as duas, e `telefoneDe()` resolve o telefone pelo `zap.lid_map` ou pelo Baileys.
 - **Histórico sob demanda**: `buscarNoCelular(jids)` usa como âncora a mensagem salva mais antiga entre todos os ids da conversa e espera até 10 s pela resposta (`syncType 6`). Uma resposta vazia significa que não há mais mensagens.
 - **Envio**: a tela sempre consulta `/api/recipient` e mostra o nome e o telefone reais antes de confirmar. Todo envio vai para `zap.send_log`.
