@@ -144,7 +144,8 @@ export async function conectarTodas(vez = 0) {
   }
 }
 // O WhatsApp da conta principal (schema zap) está conectado agora? (usado pelo /healthz/whatsapp)
-export const principalConectada = () => [...instancias.values()].some((c) => c.schema === 'zap' && c.wa.state === 'conectado');
+// Conectada, mas sem conseguir ficar em dia por mais de 10 min, também conta como problema
+export const principalConectada = () => [...instancias.values()].some((c) => c.schema === 'zap' && c.wa.state === 'conectado' && c.wa.atrasadaHa < 10 * 60_000);
 // Servidor desligando (deploy): fecha tudo sem reconectar
 export async function encerrarTodas() {
   encerrando = true;
@@ -207,7 +208,8 @@ function esperarNovidade(c, ms, res) {
 }
 
 // Estado e QR também contam como novidade: quem está esperando fica sabendo na hora
-let estado = 'parado', qrAtual = null, sincronizando = false;
+let estado = 'parado', qrAtual = null, sincronizando = false, atrasado = false;
+let atrasadoDesde = 0; // 0 = em dia. Atravessa as reconexões: só zera quando a fila termina
 const wa = {
   sock: null, me: null,
   get state() { return estado; },
@@ -217,6 +219,11 @@ const wa = {
   // acabou de ler o QR e o celular ainda está mandando as conversas
   get sincronizando() { return sincronizando; },
   set sincronizando(s) { if (s !== sincronizando) { sincronizando = s; versao++; acordar(); } },
+  // conectado, mas o WhatsApp ainda não entregou tudo o que chegou enquanto estava fora
+  get atrasado() { return atrasado; },
+  set atrasado(s) { if (s !== atrasado) { atrasado = s; versao++; acordar(); } },
+  get atrasadaHa() { return atrasadoDesde ? Date.now() - atrasadoDesde : 0; },
+  get emDia() { return estado === 'conectado' && !atrasado; },
 };
 let desligada = false;
 
@@ -576,6 +583,26 @@ function ficarOffline() {
   }, 1_000);
 }
 
+// Ao conectar, o WhatsApp entrega a fila do que chegou enquanto estava fora e avisa quando acaba.
+// Sem esse aviso, a conexão parece boa, mas as mensagens novas ficam presas atrás da fila.
+let timerAtraso;
+function esperandoFila() {
+  atrasadoDesde ||= Date.now();
+  clearTimeout(timerAtraso);
+  timerAtraso = setTimeout(() => {
+    if (!atrasadoDesde || wa.state !== 'conectado') return;
+    wa.atrasado = true;
+    console.warn(`[${login}]`, 'conectado, mas ainda recebendo mensagens atrasadas');
+  }, Math.max(0, 30_000 - wa.atrasadaHa)); // o normal leva poucos segundos
+  timerAtraso.unref();
+}
+function filaEmDia() {
+  if (wa.atrasado) console.log(`[${login}]`, `mensagens em dia depois de ${Math.round(wa.atrasadaHa / 60_000)} min`);
+  clearTimeout(timerAtraso);
+  atrasadoDesde = 0;
+  wa.atrasado = false;
+}
+
 let tentativas = 0;
 let substituicoes = 0; // quantas vezes outra instância tomou a sessão em seguida
 
@@ -633,11 +660,13 @@ async function abrirConexao() {
     markOnlineOnConnect: false, // não aparecer "online" para os contatos
     syncFullHistory: false,     // histórico recente na conexão; o mais antigo é pedido sob demanda
     getMessage: async (key) => {
-      const r = await q('select raw from zap.messages where chat_jid = $1 and id = $2', [jidNormalizedUser(key.remoteJid), key.id]);
+      // from_me: o Baileys usa isto para reenviar; uma mensagem recebida nunca pode sair como se fosse nossa
+      const r = await q('select raw from zap.messages where chat_jid = $1 and id = $2 and from_me = $3', [jidNormalizedUser(key.remoteJid), key.id, !!key.fromMe]);
       return r.rows[0] ? JSON.parse(r.rows[0].raw, BufferJSON.reviver).message : undefined;
     },
   });
   wa.sock = viva = sock;
+  let filaEntregue = false; // pode ser avisado antes ou depois do 'open'
 
   sock.ev.on('creds.update', () => saveCreds().catch((e) => console.error(`[${login}]`, 'erro ao salvar sessão:', e.message)));
 
@@ -649,6 +678,7 @@ async function abrirConexao() {
       wa.qr = await QRCode.toDataURL(u.qr);
     }
     if (u.isNewLogin) vinculoNovo = true;
+    if (u.receivedPendingNotifications) { filaEntregue = true; filaEmDia(); }
     if (u.connection === 'open') {
       if (vinculoNovo) {
         vinculoNovo = false;
@@ -661,6 +691,7 @@ async function abrirConexao() {
       // ficou de pé por 2 min sem ninguém tomar a sessão: zera a contagem de substituições
       setTimeout(() => { if (wa.sock === sock && wa.state === 'conectado') substituicoes = 0; }, 120_000);
       wa.state = 'conectado';
+      if (!filaEntregue) esperandoFila();
       wa.qr = null;
       wa.me = jidNormalizedUser(sock.user?.id);
       conectadoEm = Date.now();
@@ -674,14 +705,18 @@ async function abrirConexao() {
         wa.state = 'parado'; wa.qr = null; return;
       }
       const code = u.lastDisconnect?.error?.output?.statusCode;
+      // o que o WhatsApp apontou como motivo (ex.: ack status/media = ficou sem confirmação). Sem ids nem conteúdo
+      const alvo = u.lastDisconnect?.error?.data?.attrs;
+      const motivo = [alvo?.class, alvo?.type].filter((x) => typeof x === 'string').join('/');
       const durou = conectadoEm ? Math.round((Date.now() - conectadoEm) / 60_000) : 0;
       conectadoEm = 0;
-      console.warn(`[${login}]`, `conexão caiu (código ${code ?? '?'}: ${u.lastDisconnect?.error?.message || 'sem detalhe'}) depois de ${durou} min`);
+      console.warn(`[${login}]`, `conexão caiu (código ${code ?? '?'}: ${u.lastDisconnect?.error?.message || 'sem detalhe'}${motivo && ' ' + motivo}) depois de ${durou} min`);
       let espera = esperaDaVez();
       if (code === DisconnectReason.loggedOut) {
         console.warn(`[${login}]`, 'Aparelho desconectado no celular: apagando sessão e gerando novo QR');
         wa.state = 'desconectado: aparelho removido no celular';
         // se não der, a próxima conexão é recusada de novo e volta para cá
+        filaEmDia(); // vínculo novo começa do zero
         await limparSessao(q).catch((e) => console.error(`[${login}]`, 'não deu para apagar a sessão:', e.message));
       } else if (code === DisconnectReason.connectionReplaced) {
         // outra instância abriu a mesma sessão. Se ela é a dona registrada (ex.: a versão nova de um deploy),

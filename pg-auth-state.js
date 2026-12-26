@@ -28,6 +28,7 @@ export async function usePgAuthState(q) {
     async set(data) {
       const upserts = [], deletes = [];
       for (const type in data) {
+        if (type === 'message-secret') continue; // uma linha por mensagem recebida: não cabe no banco. Sem ela, o Baileys usa o getMessage
         for (const id in data[type]) {
           const v = data[type][id];
           if (v) upserts.push([`${type}-${id}`, JSON.stringify(v, BufferJSON.replacer)]);

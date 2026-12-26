@@ -246,8 +246,9 @@ function mostrarFaixa(f) {
   $('verQr').classList.toggle('h', !f.qr); $('verQr').classList.toggle('soCelular', !aberta);
   $('verQr').textContent = $('app').classList.contains('aberto') && !aberta ? 'Ver conversas' : 'Ver QR';
 }
-const faixaDoEstado = (s, sincronizando) => s === 'conectado'
-  ? (sincronizando ? { titulo: 'Sincronizando conversas…', texto: 'O celular está enviando as conversas. A lista se atualiza sozinha.', leve: true, conectado: true } : null)
+const faixaDoEstado = (s, sincronizando, atrasado) => s === 'conectado'
+  ? (atrasado && !sincronizando ? { titulo: 'Recebendo mensagens atrasadas…', texto: 'As mais novas ainda podem não aparecer.', leve: true, conectado: true }
+    : sincronizando ? { titulo: 'Sincronizando conversas…', texto: 'O celular está enviando as conversas. A lista se atualiza sozinha.', leve: true, conectado: true } : null)
   : s === 'aguardando_qr' ? { titulo: 'WhatsApp DESCONECTADO', texto: 'Mensagens novas não estão chegando. Leia o QR para reconectar.', qr: true }
   : ['parado', 'iniciando', 'reconectando'].includes(s) ? { titulo: 'Conectando ao WhatsApp…', texto: 'As mensagens podem estar desatualizadas.', leve: true }
   : { titulo: 'WhatsApp DESCONECTADO', texto: 'Mensagens novas não estão chegando (' + s + ').' };
@@ -265,7 +266,7 @@ async function status() {
     if (s.login) $('quem').textContent = s.login;
     conectado = s.state === 'conectado';
     $('estado').textContent = '';
-    mostrarFaixa(faixaDoEstado(s.state, s.sincronizando));
+    mostrarFaixa(faixaDoEstado(s.state, s.sincronizando, s.atrasado));
     somenteLeitura = !!s.somenteLeitura;
     $('comp').classList.toggle('h', somenteLeitura);
     $('telaQr').classList.toggle('h', !s.qr || !!aberta);

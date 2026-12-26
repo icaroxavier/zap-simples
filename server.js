@@ -205,7 +205,7 @@ app.get('/', (req, res) => res.sendFile('index.html', { root: import.meta.dirnam
 // ---------- API (usada pela página e pela outra IA) ----------
 app.get('/api/status', auth, (req, res) => {
   req.conta.garantir(); // conta nova ou QR expirado: começa a conectar para gerar o QR
-  res.json({ state: wa.state, qr: wa.qr, somenteLeitura: SOMENTE_LEITURA, login: req.conta.login, ...(wa.sincronizando && { sincronizando: true }) });
+  res.json({ state: wa.state, qr: wa.qr, somenteLeitura: SOMENTE_LEITURA, login: req.conta.login, ...(wa.sincronizando && { sincronizando: true }), ...(wa.atrasado && { atrasado: true }) });
 });
 
 const pag = (req, padrao, max) => ({
@@ -252,7 +252,7 @@ app.get('/api/chats', auth, async (req, res) => {
   const p = pag(req, 10, 50);
   const texto = (req.query.q || '').trim();
   const dig = texto.replace(/\D/g, '');
-  const cursor = req.conta.cursor(), atualizado = wa.state === 'conectado';
+  const cursor = req.conta.cursor(), atualizado = wa.emDia;
   const pedido = String(req.query.arquivadas || (texto ? 'todas' : 'nao'));
   if (!['nao', 'sim', 'todas'].includes(pedido)) return res.status(400).json({ erro: 'arquivadas: use nao, sim ou todas' });
   const quais = pedido === 'todas' ? [true, false] : [pedido === 'sim'];
@@ -281,7 +281,7 @@ app.get('/api/novidades', auth, async (req, res) => {
   const espera = Math.min(Math.max(Number(req.query.espera) || 0, 0), 25);
   if (desde && espera) await conta.esperarNovidade(desde, espera * 1000, res);
   if (res.destroyed) return; // o cliente desistiu
-  const base = { atualizado: wa.state === 'conectado', ...(wa.sincronizando && { sincronizando: true }), cursor: conta.cursor() };
+  const base = { atualizado: wa.emDia, ...(wa.sincronizando && { sincronizando: true }), cursor: conta.cursor() };
   if (!desde) return res.json({ mudou: false, ...base });
   const lista = conta.novidadesDesde(desde);
   if (!lista || lista.length > MAX_NOVIDADES) return res.json({ mudou: true, recarregar: true, ...base });
@@ -441,7 +441,7 @@ app.get('/api/messages', auth, async (req, res) => {
     const limite = Math.max(p.limit, 20);
     const r = await q(`with ref as (select max(ts) as ts from zap.messages where chat_jid = any($1) and id = $2)
       ${CONSULTA_MENSAGENS} and m.id <> $2 and m.ts >= (select ts from ref) order by m.ts, m.id limit $3`, [jids, req.query.depois, limite + 1]);
-    const atualizado = wa.state === 'conectado';
+    const atualizado = wa.emDia;
     if (!r.rows.length) {
       const existe = await q('select 1 from zap.messages where chat_jid = any($1) and id = $2 limit 1', [jids, req.query.depois]);
       if (!existe.rows.length) return res.status(404).json({ erro: 'mensagem de "depois" não encontrada nesta conversa: leia sem "depois"' });
@@ -455,12 +455,12 @@ app.get('/api/messages', auth, async (req, res) => {
 
   const consultar = () => q(`${CONSULTA_MENSAGENS} order by m.ts desc limit $2 offset $3`, [jids, p.limit + 1, p.offset]);
   let r = await consultar();
-  // `atualizado`: conectado ao WhatsApp, então as mensagens novas chegam em tempo real e as recentes estão em dia.
+  // `atualizado`: conectado ao WhatsApp e sem fila atrasada, então as mensagens novas chegam em tempo real e as recentes estão em dia.
   // `historico`: só sobre mensagens MAIS ANTIGAS que as que estão salvas:
   //   'parcial'        há mais no banco (use proximoOffset)
   //   'completo'       o celular confirmou que não há mais antigas (início da conversa)
   //   'nao_confirmado' não deu para perguntar ao celular agora; pedir de novo com proximoOffset tenta outra vez
-  const atualizado = wa.state === 'conectado';
+  const atualizado = wa.emDia;
   let historico = 'parcial', aviso = null, temMais = r.rows.length > p.limit;
   if (!temMais) {
     const chave = conversas.rows.map((x) => x.jid).sort().join('|');
@@ -491,7 +491,7 @@ app.get('/api/messages', auth, async (req, res) => {
       // sem_resposta, erro ou tentativa recente que falhou (pulado_falhou)
       historico = 'nao_confirmado';
       temMais = true;
-      aviso = 'As mensagens recentes estão atualizadas, mas o celular não respondeu ao pedido de mensagens mais antigas. '
+      aviso = (atualizado ? 'As mensagens recentes estão atualizadas, mas o' : 'O') + ' celular não respondeu ao pedido de mensagens mais antigas. '
         + 'Para tentar de novo, peça a próxima página (proximoOffset).';
     }
   }

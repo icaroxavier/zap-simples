@@ -88,6 +88,12 @@ Variáveis de ambiente: `APP_USER`, `APP_PASS`, `API_KEY`, `DATABASE_URL`, `PORT
     - `chats.archived`: o WhatsApp guarda as arquivadas no registro `regular_low` e só manda diferenças. Por isso `lerArquivadasEm()` relê esse registro do começo uma vez por vínculo (marca `arquivadas-lidas` em `zap.auth`). A releitura **não** pode usar `isInitialSync = true`: o Baileys retém as marcações esperando o histórico inicial.
     - A lista vem sem as arquivadas (`?arquivadas=sim|todas` muda isso); a busca procura em todas e a novidade traz `arquivada`.
 
+16. **26/12**: conexão caindo a cada 50 min desde 23/12 (`Stream Errored (ack)`), com as mensagens chegando até 33 h atrasadas e tudo parecendo conectado.
+    - Bate com defeitos conhecidos do Baileys 7.0.0-rc14: não confirmava os status (stories) que chegam no formato novo (WhiskeySockets/Baileys#2858) e pedia só as primeiras 100 pendências depois de reconectar (#2954). Corrigidos nas versões seguintes; passamos para a 7.3.1, que também traz correções de segurança.
+    - Em 26/12 às 01:33 o WhatsApp desvinculou o aparelho (401). Não se sabe se foi por causa disso.
+    - Agora `atrasado` aparece na tela e em `/api/status` quando a fila passa de 30 s, e o `/healthz/whatsapp` falha se passar de 10 min. O log da queda diz o que ficou sem confirmação (ex.: `status/media`).
+    - O Baileys novo quer guardar um segredo por mensagem (`message-secret`). `pg-auth-state.js` ignora de propósito, para não encher o banco: na falta, ele usa o `getMessage`.
+
 ## Como as coisas funcionam (detalhes que não estão no README)
 
 - **Conexão**: `conectar()` pode ser chamado à vontade; só existe uma conexão por conta (`viva`/`conectando`). Toda falha agenda outra tentativa com espera crescente (até 30 s); nada fica parado esperando reinício.

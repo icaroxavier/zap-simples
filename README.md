@@ -90,7 +90,7 @@ Mande o header `x-api-key: <sua chave>` em todas as chamadas. Cada conta tem a s
 
 `sincronizando: true` aparece logo depois de ler o QR, enquanto o celular manda as conversas: a lista ainda está incompleta.
 
-`atualizado: false` significa WhatsApp desconectado: "nada novo" não quer dizer que ninguém escreveu.
+`atualizado: false` significa WhatsApp desconectado ou ainda entregando mensagens atrasadas: "nada novo" não quer dizer que ninguém escreveu. `GET /api/status` diz qual dos dois (`state` e `atrasado`).
 
 - Listas paginadas: `{ itens, total, temMais, proximoOffset }`. Limites: 50 por página nas buscas, 100 nas mensagens.
 - Telefone real (`+55...`) em conversas, autores e destinatários, mesmo quando o WhatsApp usa `@lid`.
