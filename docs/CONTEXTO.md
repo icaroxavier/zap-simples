@@ -16,11 +16,11 @@ Painel web e API para o WhatsApp **pessoal**, para outra IA ler e mandar mensage
 
 | O quê | Onde |
 |---|---|
-| Código | GitHub `icaroxavier/zap-simples` (privado), branch `main` |
-| Hospedagem | Render, plano **Free** desde 30/11/2026 (o Starter foi suspenso por cobrança). Dorme após 15 min sem visitas, então o servidor se visita a cada 10 min (`server.js`) e um GitHub Actions (`.github/workflows/despertador.yml`) o acorda a cada 30 min como reserva. O Free dá 750 h/mês, o bastante para 1 serviço 24 h. Serviço `srv-dbup4cpsrm7s73fiol4g`, workspace `tea-csp7i13gbbvc73etff8g` |
+| Código | GitHub `icaroxavier/zap-simples` (público), branch `main` |
+| Hospedagem | Render, plano **Free** desde 30/11/2026. Dorme após 15 min sem visitas, então o servidor se visita a cada 10 min (`server.js`) e um GitHub Actions (`.github/workflows/despertador.yml`) o acorda a cada 30 min como reserva. O Free dá 750 h/mês, o bastante para 1 serviço 24 h |
 | URL | https://zap-simples.onrender.com |
 | Deploy | Automático a cada push na `main`. Build `npm install`, start `npm start` |
-| Banco | Supabase Postgres, projeto `spgugzlnqrbgpyxxnilc` (us-east-1), schema `zap`. Conexão pelo pooler em **modo sessão** (porta 5432) |
+| Banco | Supabase Postgres (us-east-1), schema `zap`. Conexão pelo pooler em **modo sessão** (porta 5432) |
 | Node | >= 22 (o local usa 26). Projeto em ESM (`"type": "module"`) |
 
 Variáveis de ambiente: `APP_USER`, `APP_PASS`, `API_KEY`, `DATABASE_URL`, `PORT` e, opcionais, `READ_ONLY` e `TOTP_SECRET`.
@@ -69,7 +69,7 @@ Variáveis de ambiente: `APP_USER`, `APP_PASS`, `API_KEY`, `DATABASE_URL`, `PORT
     - status só aparece quando está desconectado;
     - atualização a cada 5 s, só do banco (trocada em 22/12, ver item 14).
 
-11. **30/11**: a Render suspendeu o serviço por cobrança. Foi criado o "despertador" para o plano grátis: o servidor se visita a cada 10 min e há um GitHub Actions de reserva a cada 30 min. Falta o dono trocar o plano para Free e regularizar a conta na Render.
+11. **30/11**: o serviço passou para o plano grátis da Render. Foi criado o "despertador": o servidor se visita a cada 10 min e há um GitHub Actions de reserva a cada 30 min.
 12. **03/12**: várias contas. Decisões:
     - **Um schema por conta** (`zap_u<id>`), em vez de uma coluna `user_id` em todas as tabelas. O código continua escrevendo SQL com `zap.`, e `consultaDaConta(schema)` (db.js) troca pelo schema da conta. Assim o isolamento não depende de lembrar um `where user_id` em cada consulta.
     - `wa.js` virou uma fábrica: `criarInstancia(conta)` tem estado próprio (socket, memória, filas). Só a "dona da sessão" é global e passou para `contas.controle`.
@@ -115,7 +115,6 @@ Variáveis de ambiente: `APP_USER`, `APP_PASS`, `API_KEY`, `DATABASE_URL`, `PORT
 ## Pendências e ideias
 
 - **Notificações e "sincronizando"**: falta confirmar com o dono se melhorou depois de 28/11. Se não melhorou, olhar nos logs o código das quedas e atacar as reconexões.
-- **~14,8 mil mensagens** foram salvas por engano antes da política de "só conversas abertas". Ainda não foi decidido se devem ser apagadas; é irreversível e precisa de confirmação.
 - No celular, o dono deve remover o dispositivo antigo "Chrome", da época do whatsapp-web.js, em *Dispositivos conectados*.
 - Testar respostas a menus interativos com uma empresa automatizada real (o dono vai testar).
 - Catálogo de produtos: investigar se o Baileys ainda suporta `getCatalog`, ou testar com uma empresa que sabidamente tem catálogo.
